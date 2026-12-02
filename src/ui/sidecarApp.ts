@@ -1,0 +1,78 @@
+import type { UsageDashboardPayload } from '../shared/types.js';
+import { createDashboardController } from './dashboard.js';
+
+function getToken(): string {
+  try {
+    return new URLSearchParams(window.location.search).get('token') || '';
+  } catch {
+    return '';
+  }
+}
+
+function syncSidecarTheme(): void {
+  const apply = () => {
+    const bg = getComputedStyle(document.documentElement).backgroundColor;
+    // If Antigravity sidecar preload sets theme class or media query handles it, reflect dark/light attribute cleanly
+    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    if (document.documentElement.classList.contains('dark') || (!bg && prefersDark)) {
+      document.documentElement.setAttribute('data-theme', 'dark');
+    }
+  };
+  apply();
+  window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', apply);
+}
+
+async function fetchDashboard(params: Record<string, string | number | boolean | undefined>): Promise<UsageDashboardPayload> {
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined) search.set(k, String(v));
+  }
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['x-sidecar-token'] = token;
+
+  const res = await fetch(`/api/dashboard?${search.toString()}`, { headers });
+  if (!res.ok) {
+    throw new Error(`Sidecar HTTP ${res.status}`);
+  }
+  return (await res.json()) as UsageDashboardPayload;
+}
+
+async function postApi(path: string, body: Record<string, unknown>): Promise<void> {
+  const token = getToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['x-sidecar-token'] = token;
+  const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error(`Sidecar HTTP ${res.status}`);
+}
+
+const controller = createDashboardController({
+  refresh(args) {
+    return fetchDashboard({
+      preset: args.preset,
+      startMs: args.startMs,
+      endMs: args.endMs,
+      refresh: args.force ? '1' : '0',
+    });
+  },
+  queryRange(args) {
+    return fetchDashboard({
+      preset: args.preset,
+      startMs: args.startMs,
+      endMs: args.endMs,
+      refresh: '0',
+    });
+  },
+  async setPreferences(args) {
+    await postApi('/api/preferences', args);
+    return fetchDashboard({ preset: args.preset, startMs: args.startMs, endMs: args.endMs, refresh: '0' });
+  },
+  async syncModelDial(args) {
+    await postApi('/api/modeldial/sync', {});
+    return fetchDashboard({ preset: args.preset, startMs: args.startMs, endMs: args.endMs, refresh: '0' });
+  },
+});
+
+syncSidecarTheme();
+controller.mount();
+void controller.triggerRefresh(true);

@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { calculateApiEquivalentUsd } from '../.test-dist/server/pricing.js';
+import { LocalUsageReader } from '../.test-dist/server/localUsage.js';
+import {
+  estimateQuotaUsage,
+  FALLBACK_MODELDIAL_ENTRIES,
+  parseModelDialChunk,
+} from '../.test-dist/server/modelDial.js';
+
+function encodeVarint(num) {
+  let n = BigInt(num);
+  const bytes = [];
+  while (n >= 0x80n) {
+    bytes.push(Number((n & 0x7fn) | 0x80n));
+    n >>= 7n;
+  }
+  bytes.push(Number(n));
+  return Buffer.from(bytes);
+}
+
+function fieldVarint(field, val) {
+  return Buffer.concat([encodeVarint((field << 3) | 0), encodeVarint(val)]);
+}
+
+function fieldBytes(field, buf) {
+  return Buffer.concat([encodeVarint((field << 3) | 2), encodeVarint(buf.length), buf]);
+}
+
+function buildStepMetadata(ms) {
+  const sec = Math.floor(ms / 1000);
+  const nano = Math.round((ms % 1000) * 1e6);
+  const ts = Buffer.concat([fieldVarint(1, sec), fieldVarint(2, nano)]);
+  return fieldBytes(1, ts);
+}
+
+function buildGenMetadata({ stepIdx, modelName, input, cache, output, requestId }) {
+  const usage = Buffer.concat([
+    fieldVarint(2, input),
+    fieldVarint(3, output),
+    fieldVarint(5, cache),
+  ]);
+  const reqEntry = Buffer.concat([
+    fieldBytes(1, Buffer.from('request_id')),
+    fieldBytes(2, Buffer.from(requestId)),
+  ]);
+  const chat = Buffer.concat([
+    fieldBytes(4, usage),
+    fieldBytes(20, reqEntry),
+    fieldBytes(21, Buffer.from(modelName)),
+  ]);
+  return Buffer.concat([fieldBytes(1, chat), fieldVarint(2, stepIdx)]);
+}
+
+test('calculateApiEquivalentUsd prices verified Gemini models and maps Orchestrator aliases', () => {
+  const g4h = calculateApiEquivalentUsd('Gemini 4 Hydrogen (High)', 1_000_000, 2_000_000, 100_000);
+  assert.ok(g4h);
+  // 1M * 1.5 + 2M * 0.075 + 0.1M * 7.5 = 1.5 + 0.15 + 0.75 = 2.40
+  assert.equal(Number(g4h.usd.toFixed(4)), 2.4);
+
+  const orchNeon = calculateApiEquivalentUsd('Orchestrator (Neon)', 1_000_000, 0, 100_000);
+  assert.ok(orchNeon);
+  assert.equal(Number(orchNeon.usd.toFixed(4)), 4.5);
+
+  const unknownPartner = calculateApiEquivalentUsd('Claude Opus 5.5 (High)', 100_000, 0, 10_000);
+  assert.equal(unknownPartner, null);
+});
+
+test('parseModelDialChunk extracts current Antigravity entries and skips archived/conflict rows', () => {
+  const mockChunk = `
+    var x = [
+      {"id":"google-pro-neon-20261119","provider":"google-antigravity","plan":"AI Pro · Antigravity","model_en":"Gemini 4 Neon","record_status":"current","archive":false,"conflict":false,"weekly_tokens":192500000,"weekly_api_equivalent_usd":105.12,"five_hour_tokens":55000000,"five_hour_api_equivalent_usd":30.03,"source_url":"https://modeldial.com"},
+      {"id":"google-pro-old","provider":"google-antigravity","plan":"AI Pro","model_en":"Gemini 4 Neon","record_status":"historical","archive":false,"conflict":false,"weekly_tokens":100,"five_hour_tokens":20},
+      {"id":"openai-plus","provider":"openai","plan":"Plus","model_en":"GPT-6","record_status":"current","weekly_tokens":100}
+    ];
+  `;
+  const entries = parseModelDialChunk(mockChunk);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].planKey, 'pro');
+  assert.equal(entries[0].modelKey, 'gemini-4-neon');
+  assert.equal(entries[0].fiveHourTokens, 55_000_000);
+});
+
+test('estimateQuotaUsage computes direct dual-scale, indirect Google pool, and marks unbenchmarked incomplete', () => {
+  // 1) Direct Gemini 4 Neon on Pro 5h: 5.5M tokens (10% of 55M) & $3.0037 API USD (~10% of $30.0369)
+  const direct = estimateQuotaUsage(
+    [
+      {
+        model: 'Gemini 4 Neon (High)',
+        requestCount: 1,
+        inputTokens: 1_000_000,
+        cacheReadTokens: 4_500_000,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 5_500_000,
+        cacheHitPercent: 81.8,
+        apiEquivalentUsd: 3.0037,
+        pricingStatus: 'priced',
+        pricingSource: 'test',
+      },
+    ],
+    FALLBACK_MODELDIAL_ENTRIES,
+    'pro',
+    '5h',
+    true,
+  );
+  assert.equal(direct.status, 'ok');
+  assert.equal(direct.isIndirect, false);
+  assert.equal(direct.minPercent, 10);
+  assert.equal(direct.maxPercent, 10);
+
+  // 2) Indirect Gemini 4 Carbon on Pro 5h (no direct Carbon Pro row on ModelDial, uses Google pool API USD)
+  const indirect = estimateQuotaUsage(
+    [
+      {
+        model: 'Gemini 4 Carbon (High)',
+        requestCount: 1,
+        inputTokens: 500_000,
+        cacheReadTokens: 0,
+        outputTokens: 50_000,
+        thinkingTokens: 0,
+        totalTokens: 550_000,
+        cacheHitPercent: 0,
+        apiEquivalentUsd: 3.0,
+        pricingStatus: 'priced',
+        pricingSource: 'test',
+      },
+    ],
+    FALLBACK_MODELDIAL_ENTRIES,
+    'pro',
+    '5h',
+    true,
+  );
+  assert.equal(indirect.status, 'ok');
+  assert.equal(indirect.isIndirect, true);
+  assert.ok((indirect.minPercent ?? 0) >= 9.9 && (indirect.maxPercent ?? 0) <= 10.1);
+
+  // 3) Mixed with unbenchmarked Claude Opus 5.5 => partial + isIncomplete
+  const mixed = estimateQuotaUsage(
+    [
+      {
+        model: 'Gemini 4 Hydrogen (High)',
+        requestCount: 1,
+        inputTokens: 1_100_000,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 1_100_000,
+        cacheHitPercent: 0,
+        apiEquivalentUsd: 1.65,
+        pricingStatus: 'priced',
+        pricingSource: 'test',
+      },
+      {
+        model: 'Claude Opus 5.5 (High)',
+        requestCount: 1,
+        inputTokens: 100_000,
+        cacheReadTokens: 0,
+        outputTokens: 10_000,
+        thinkingTokens: 0,
+        totalTokens: 110_000,
+        cacheHitPercent: 0,
+        apiEquivalentUsd: null,
+        pricingStatus: 'unpriced',
+        pricingSource: null,
+      },
+    ],
+    FALLBACK_MODELDIAL_ENTRIES,
+    'pro',
+    '5h',
+    true,
+  );
+  assert.equal(mixed.status, 'partial');
+  assert.equal(mixed.isIncomplete, true);
+  assert.deepEqual(mixed.unbenchmarkedModels, ['Claude Opus 5.5 (High)']);
+
+  // 4) Mixed: model with ONLY direct token benchmark (Hydrogen) + dual benchmark (Neon) must sum per-model bounds accurately
+  const tokenOnlyPlusDual = estimateQuotaUsage(
+    [
+      {
+        model: 'Gemini 4 Neon (High)',
+        requestCount: 1,
+        inputTokens: 1_000_000,
+        cacheReadTokens: 4_500_000,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 5_500_000, // 10% of 55M
+        cacheHitPercent: 81.8,
+        apiEquivalentUsd: 3.0037, // 10% of $30.0369
+        pricingStatus: 'priced',
+        pricingSource: 'test',
+      },
+      {
+        model: 'Gemini 4 Hydrogen (High)',
+        requestCount: 1,
+        inputTokens: 11_000_000,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 11_000_000, // 10% of 110M
+        cacheHitPercent: 0,
+        apiEquivalentUsd: null, // simulate missing API pricing so only token dim exists
+        pricingStatus: 'unpriced',
+        pricingSource: null,
+      },
+    ],
+    FALLBACK_MODELDIAL_ENTRIES,
+    'pro',
+    '5h',
+    true,
+  );
+  assert.equal(tokenOnlyPlusDual.minPercent, 20);
+  assert.equal(tokenOnlyPlusDual.maxPercent, 20);
+});
+
+test('LocalUsageReader summarizes range, conversation, and per-turn estimates with child subagent DBs', () => {
+  const root = mkdtempSync(join(tmpdir(), 'antibar-usage-'));
+  try {
+    const missingReader = new LocalUsageReader(join(root, 'missing'));
+    const missingRes = missingReader.summarizeRange('today', 0, Date.now());
+    assert.equal(missingRes.status, 'unavailable');
+
+    const appDir = join(root, 'antigravity');
+    const convDir = join(appDir, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+
+    const t1 = Date.UTC(2026, 11, 2, 2, 0, 0);
+    const t2 = Date.UTC(2026, 11, 2, 4, 0, 0);
+    const db = new DatabaseSync(join(convDir, 'conv-1.db'));
+    db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    db.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-1', 'conv-1');
+
+    const insStep = db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)');
+    const insGen = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
+
+    // Turn 0 starts at step 0 (step_type 14)
+    insStep.run(0, 14, buildStepMetadata(t1));
+    insStep.run(1, 15, buildStepMetadata(t1 + 1000));
+    // Turn 1 starts at step 5 (step_type 14)
+    insStep.run(5, 14, buildStepMetadata(t2));
+    insStep.run(6, 15, buildStepMetadata(t2 + 1000));
+
+    insGen.run(1, buildGenMetadata({ stepIdx: 1, modelName: 'Gemini 4 Hydrogen (High)', input: 1_000_000, cache: 0, output: 100_000, requestId: 'req-1' }));
+    // Duplicate requestId should deduplicate
+    insGen.run(2, buildGenMetadata({ stepIdx: 1, modelName: 'Gemini 4 Hydrogen (High)', input: 1_000_000, cache: 0, output: 100_000, requestId: 'req-1' }));
+    // Turn 1 generation
+    insGen.run(3, buildGenMetadata({ stepIdx: 6, modelName: 'Gemini 4 Neon (High)', input: 500_000, cache: 0, output: 50_000, requestId: 'req-2' }));
+    db.close();
+
+    // Child subagent DB linked by cascade_id = 'conv-1' during Turn 1
+    const subDb = new DatabaseSync(join(convDir, 'sub-1.db'));
+    subDb.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    subDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    subDb.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    subDb.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('sub-1', 'conv-1');
+    subDb.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(0, 15, buildStepMetadata(t2 + 2000));
+    subDb.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+      1,
+      buildGenMetadata({ stepIdx: 0, modelName: 'Gemini 4 Neon (High)', input: 500_000, cache: 0, output: 50_000, requestId: 'req-sub-1' }),
+    );
+    subDb.close();
+
+    const reader = new LocalUsageReader(appDir);
+    const rangeRes = reader.summarizeRange('custom', t1 - 1000, t2 + 10_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
+    assert.equal(rangeRes.status, 'ok');
+    assert.equal(rangeRes.totalRequests, 3);
+    assert.equal(rangeRes.totalTokens, 2_200_000);
+    assert.equal(rangeRes.estimate.status, 'ok');
+    assert.ok((rangeRes.estimate.minPercent ?? 0) > 0);
+    assert.equal(rangeRes.estimate5h.windowKind, '5h');
+    assert.equal(rangeRes.estimateWeekly.windowKind, 'weekly');
+    assert.equal(rangeRes.topConversations.length, 1);
+    assert.equal(rangeRes.topConversations[0].conversationId, 'conv-1');
+    assert.equal(rangeRes.topConversations[0].requestCount, 3);
+    assert.equal(rangeRes.sparkline.length, 16);
+    assert.equal(rangeRes.sparkline.reduce((s, p) => s + p.totalTokens, 0), 2_200_000);
+    assert.ok(rangeRes.heatmapBuckets.length >= 218);
+    assert.ok(rangeRes.heatmapBuckets.some((b) => b.totalTokens >= 2_200_000));
+
+    // Multi-day custom range populates per-day dual-window estimates
+    const multiDayRes = reader.summarizeRange('custom', t1 - 24 * 3600_000, t2 + 10_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
+    assert.ok(multiDayRes.dailyBuckets.length >= 2);
+    const activeDay = multiDayRes.dailyBuckets.find((b) => b.totalTokens > 0);
+    assert.ok(activeDay?.estimate5h && (activeDay.estimate5h.minPercent ?? 0) > 0);
+    assert.ok(activeDay?.estimateWeekly && (activeDay.estimateWeekly.minPercent ?? 0) > 0);
+
+    const convRes = reader.summarizeConversation('conv-1', FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both');
+    assert.equal(convRes.status, 'ok');
+    assert.equal(convRes.requestCount, 3);
+    assert.equal(convRes.totalTokens, 2_200_000);
+    assert.equal(convRes.displayMode, 'both');
+    assert.equal(convRes.estimate5h.windowKind, '5h');
+    assert.equal(convRes.estimateWeekly.windowKind, 'weekly');
+    assert.ok((convRes.estimate5h.minPercent ?? 0) > (convRes.estimateWeekly.minPercent ?? 0));
+
+    const turnsRes = reader.summarizeTurns('conv-1', [0, 1], FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both');
+    assert.equal(turnsRes.length, 2);
+    assert.equal(turnsRes[0].requestCount, 1);
+    assert.equal(turnsRes[0].totalTokens, 1_100_000);
+    assert.equal(turnsRes[0].displayMode, 'both');
+    assert.equal(turnsRes[0].estimate5h.windowKind, '5h');
+    assert.equal(turnsRes[0].estimateWeekly.windowKind, 'weekly');
+    assert.ok((turnsRes[0].estimate5h.minPercent ?? 0) > (turnsRes[0].estimateWeekly.minPercent ?? 0));
+    assert.equal(turnsRes[1].requestCount, 2); // primary + child subagent!
+    assert.equal(turnsRes[1].totalTokens, 1_100_000);
+
+    // Empty window with readable DB => zero
+    const zeroRes = reader.summarizeRange('custom', t2 + 20_000, t2 + 30_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
+    assert.equal(zeroRes.status, 'zero');
+    assert.equal(zeroRes.estimate.status, 'zero');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

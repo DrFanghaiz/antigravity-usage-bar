@@ -1,0 +1,113 @@
+export interface ModelPriceRate {
+  modelPrefix: string;
+  inputPerMillionUsd: number;
+  cacheReadPerMillionUsd: number;
+  outputPerMillionUsd: number;
+  source: string;
+  verifiedAt: string;
+}
+
+export const GOOGLE_AI_STUDIO_PRICING_SOURCE = 'https://aistudio.google.com/docs/pricing';
+export const PRICING_VERIFIED_AT = '2026-12-02';
+
+/**
+ * Verified public Standard API rates (USD per 1M tokens).
+ * Models without verified public rates are explicitly left unpriced.
+ */
+export const PUBLIC_MODEL_RATES: ModelPriceRate[] = [
+  {
+    modelPrefix: 'gemini-4-carbon',
+    inputPerMillionUsd: 4.0,
+    cacheReadPerMillionUsd: 0.2,
+    outputPerMillionUsd: 20.0,
+    source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
+    verifiedAt: PRICING_VERIFIED_AT,
+  },
+  {
+    modelPrefix: 'gemini-4-argon',
+    inputPerMillionUsd: 4.0,
+    cacheReadPerMillionUsd: 0.2,
+    outputPerMillionUsd: 20.0,
+    source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
+    verifiedAt: PRICING_VERIFIED_AT,
+  },
+  {
+    modelPrefix: 'gemini-4-neon',
+    inputPerMillionUsd: 3.0,
+    cacheReadPerMillionUsd: 0.15,
+    outputPerMillionUsd: 15.0,
+    source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
+    verifiedAt: PRICING_VERIFIED_AT,
+  },
+  {
+    modelPrefix: 'gemini-4-hydrogen',
+    inputPerMillionUsd: 1.5,
+    cacheReadPerMillionUsd: 0.075,
+    outputPerMillionUsd: 7.5,
+    source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
+    verifiedAt: PRICING_VERIFIED_AT,
+  },
+  {
+    modelPrefix: 'gemini-3-8-flash',
+    inputPerMillionUsd: 0.75,
+    cacheReadPerMillionUsd: 0.075,
+    outputPerMillionUsd: 3.75,
+    source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
+    verifiedAt: PRICING_VERIFIED_AT,
+  },
+  {
+    modelPrefix: 'gemini-3-1-pro',
+    inputPerMillionUsd: 2.0,
+    cacheReadPerMillionUsd: 0.2,
+    outputPerMillionUsd: 12.0,
+    source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
+    verifiedAt: PRICING_VERIFIED_AT,
+  },
+];
+
+export function normalizeModelKey(label: string): string {
+  const raw = String(label || '').trim();
+  if (/orchestrator/i.test(raw)) {
+    if (/hydrogen/i.test(raw)) return 'gemini-4-hydrogen';
+    if (/neon/i.test(raw)) return 'gemini-4-neon';
+    if (/argon/i.test(raw)) return 'gemini-4-argon';
+    if (/carbon/i.test(raw)) return 'gemini-4-carbon';
+  }
+  return raw
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, '')
+    .trim()
+    .replace(/[.\s]+/g, '-')
+    .replace(/-+/g, '-');
+}
+
+export function findPublicRate(modelLabel: string): ModelPriceRate | null {
+  const key = normalizeModelKey(modelLabel);
+  if (!key) return null;
+  // Orchestrator / unverified partner models without an explicit public price remain unpriced.
+  for (const rate of PUBLIC_MODEL_RATES) {
+    if (key === rate.modelPrefix || key.startsWith(`${rate.modelPrefix}-`)) {
+      return rate;
+    }
+  }
+  return null;
+}
+
+export function calculateApiEquivalentUsd(
+  modelLabel: string,
+  inputTokens: number,
+  cacheReadTokens: number,
+  outputTokens: number,
+): { usd: number; source: string } | null {
+  const rate = findPublicRate(modelLabel);
+  if (!rate) return null;
+  const usd =
+    (Math.max(0, inputTokens) * rate.inputPerMillionUsd +
+      Math.max(0, cacheReadTokens) * rate.cacheReadPerMillionUsd +
+      Math.max(0, outputTokens) * rate.outputPerMillionUsd) /
+    1_000_000;
+  return {
+    usd,
+    source: `${rate.source} (${rate.verifiedAt})`,
+  };
+}

@@ -1,0 +1,373 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import type {
+  CycleSegment,
+  GroupRangeDelta,
+  QuotaGroup,
+  QuotaSample,
+  QuotaSnapshot,
+} from '../shared/types.js';
+import { LS_SOURCE_LABEL, QUOTA_FALLBACK_GUIDANCE } from './quotaClient.js';
+
+const MAX_GAP_MS = 15 * 60 * 1000;
+const DAY_MS = 86_400_000;
+
+function utcDateKey(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function listUtcDatesBetween(startMs: number, endMs: number): string[] {
+  const dates: string[] = [];
+  const startDay = Math.floor(startMs / DAY_MS) * DAY_MS;
+  const endDay = Math.floor(endMs / DAY_MS) * DAY_MS;
+  for (let d = startDay; d <= endDay; d += DAY_MS) {
+    dates.push(utcDateKey(d));
+  }
+  return dates;
+}
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+export class QuotaHistoryStore {
+  private readonly baseDir: string;
+  private readonly sessionSeq: number;
+  private activeAccountHash = '';
+  private lastSuccessByAccount = new Map<string, QuotaSnapshot>();
+  private lastRecordedSampleByKey = new Map<string, QuotaSample>();
+  private writeError: string | null = null;
+
+  constructor(dataDir: string, sessionSeq = Date.now()) {
+    this.baseDir = join(dataDir, 'quota-history');
+    this.sessionSeq = sessionSeq;
+  }
+
+  getLastWriteError(): string | null {
+    return this.writeError;
+  }
+
+  getActiveAccountHash(): string {
+    return this.activeAccountHash;
+  }
+
+  /**
+   * Reconciles a live quota fetch against account isolation and stale-fallback rules.
+   * Never leaks previous account's snapshot when the active account changes.
+   */
+  reconcileFetch(live: QuotaSnapshot): QuotaSnapshot {
+    if (live.status === 'ok' && live.account) {
+      const nextHash = live.account.accountHash;
+      const accountChanged = Boolean(this.activeAccountHash && this.activeAccountHash !== nextHash);
+      if (accountChanged) {
+        this.lastRecordedSampleByKey.clear();
+      }
+      this.activeAccountHash = nextHash;
+      const normalized: QuotaSnapshot = {
+        ...live,
+        accountChanged,
+      };
+      this.lastSuccessByAccount.set(nextHash, normalized);
+      this.appendSamples(nextHash, normalized.fetchedAtMs, normalized.groups);
+      return normalized;
+    }
+
+    // Explicit sign-out / unauthenticated response: never preserve previous account's stale data.
+    if (live.unauthenticated) {
+      const hadActive = Boolean(this.activeAccountHash);
+      this.clearActiveAccount();
+      return {
+        ...live,
+        status: 'unavailable',
+        guidance: live.guidance ?? QUOTA_FALLBACK_GUIDANCE,
+        accountChanged: hadActive,
+      };
+    }
+
+    // Live fetch failed or returned unavailable (transient error).
+    // Only preserve cached snapshot for the SAME active account.
+    if (this.activeAccountHash) {
+      const cached = this.lastSuccessByAccount.get(this.activeAccountHash);
+      if (cached) {
+        return {
+          ...cached,
+          status: 'stale',
+          fetchedAtMs: live.fetchedAtMs,
+          errorMessage: live.errorMessage ?? '刷新失败，显示上次成功数据',
+          guidance: QUOTA_FALLBACK_GUIDANCE,
+          accountChanged: false,
+        };
+      }
+    }
+
+    return {
+      ...live,
+      status: 'unavailable',
+      guidance: live.guidance ?? QUOTA_FALLBACK_GUIDANCE,
+      accountChanged: false,
+    };
+  }
+
+  /**
+   * Explicitly switches or clears active account context (e.g. if user signs out).
+   */
+  clearActiveAccount(): void {
+    this.activeAccountHash = '';
+    this.lastRecordedSampleByKey.clear();
+  }
+
+  private accountDir(accountHash: string): string {
+    return join(this.baseDir, accountHash);
+  }
+
+  private appendSamples(accountHash: string, tsMs: number, groups: QuotaGroup[]): void {
+    if (!accountHash || groups.length === 0) return;
+    const dir = this.accountDir(accountHash);
+    const file = join(dir, `${utcDateKey(tsMs)}.jsonl`);
+    const lines: string[] = [];
+
+    for (const g of groups) {
+      if (g.remainingPercent === null) continue;
+      const dedupKey = `${accountHash}::${g.key}`;
+      const prev = this.lastRecordedSampleByKey.get(dedupKey);
+      // Avoid duplicating identical consecutive samples within 30s unless value or reset changed.
+      if (
+        prev &&
+        tsMs - prev.tsMs < 30_000 &&
+        prev.remainingPercent === g.remainingPercent &&
+        prev.resetTimeMs === g.resetTimeMs &&
+        prev.sessionSeq === this.sessionSeq
+      ) {
+        continue;
+      }
+      const sample: QuotaSample = {
+        tsMs,
+        groupKey: g.key,
+        groupLabel: g.label,
+        remainingPercent: g.remainingPercent,
+        resetTimeMs: g.resetTimeMs,
+        sessionSeq: this.sessionSeq,
+      };
+      this.lastRecordedSampleByKey.set(dedupKey, sample);
+      lines.push(JSON.stringify(sample));
+    }
+
+    if (lines.length === 0) return;
+    try {
+      mkdirSync(dir, { recursive: true });
+      appendFileSync(file, lines.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
+      this.writeError = null;
+    } catch (err) {
+      this.writeError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  loadSamples(accountHash: string, startMs: number, endMs: number): { samples: QuotaSample[]; corruptLines: number } {
+    if (!accountHash || endMs < startMs) return { samples: [], corruptLines: 0 };
+    const dir = this.accountDir(accountHash);
+    if (!existsSync(dir)) return { samples: [], corruptLines: 0 };
+
+    const dates = new Set(listUtcDatesBetween(startMs, endMs));
+    let files: string[];
+    try {
+      files = readdirSync(dir).filter((name) => name.endsWith('.jsonl') && dates.has(name.slice(0, 10)));
+    } catch {
+      return { samples: [], corruptLines: 0 };
+    }
+
+    const samples: QuotaSample[] = [];
+    let corruptLines = 0;
+    for (const name of files.sort()) {
+      let content = '';
+      try {
+        content = readFileSync(join(dir, name), 'utf8');
+      } catch {
+        corruptLines++;
+        continue;
+      }
+      for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line) as Partial<QuotaSample>;
+          if (
+            typeof parsed.tsMs === 'number' &&
+            Number.isFinite(parsed.tsMs) &&
+            typeof parsed.groupKey === 'string' &&
+            typeof parsed.groupLabel === 'string' &&
+            typeof parsed.remainingPercent === 'number' &&
+            Number.isFinite(parsed.remainingPercent)
+          ) {
+            if (parsed.tsMs > startMs && parsed.tsMs <= endMs) {
+              samples.push({
+                tsMs: parsed.tsMs,
+                groupKey: parsed.groupKey,
+                groupLabel: parsed.groupLabel,
+                remainingPercent: parsed.remainingPercent,
+                resetTimeMs:
+                  typeof parsed.resetTimeMs === 'number' && Number.isFinite(parsed.resetTimeMs)
+                    ? parsed.resetTimeMs
+                    : null,
+                sessionSeq:
+                  typeof parsed.sessionSeq === 'number' && Number.isFinite(parsed.sessionSeq)
+                    ? parsed.sessionSeq
+                    : 0,
+              });
+            }
+          } else {
+            corruptLines++;
+          }
+        } catch {
+          corruptLines++;
+        }
+      }
+    }
+
+    samples.sort((a, b) => a.tsMs - b.tsMs);
+    return { samples, corruptLines };
+  }
+
+  computeRangeDeltas(
+    accountHash: string,
+    groups: QuotaGroup[],
+    startMs: number,
+    endMs: number,
+  ): GroupRangeDelta[] {
+    if (!accountHash) return [];
+    const { samples, corruptLines } = this.loadSamples(accountHash, startMs, endMs);
+
+    const byGroup = new Map<string, { label: string; list: QuotaSample[] }>();
+    for (const g of groups) {
+      byGroup.set(g.key, { label: g.label, list: [] });
+    }
+    for (const s of samples) {
+      const entry = byGroup.get(s.groupKey);
+      if (entry) {
+        entry.list.push(s);
+        entry.label = s.groupLabel || entry.label;
+      } else {
+        byGroup.set(s.groupKey, { label: s.groupLabel, list: [s] });
+      }
+    }
+
+    const out: GroupRangeDelta[] = [];
+    for (const [groupKey, entry] of byGroup.entries()) {
+      out.push(computeGroupDelta(groupKey, entry.label, entry.list, startMs, endMs, corruptLines));
+    }
+    return out;
+  }
+}
+
+export function computeGroupDelta(
+  groupKey: string,
+  groupLabel: string,
+  samples: QuotaSample[],
+  startMs: number,
+  endMs: number,
+  corruptLines = 0,
+): GroupRangeDelta {
+  if (samples.length < 2) {
+    return {
+      groupKey,
+      groupLabel,
+      status: 'unavailable',
+      deltaPp: null,
+      sampleCount: samples.length,
+      isPartial: true,
+      partialReasons: [samples.length === 0 ? '该区间暂无已采集样本' : '仅 1 个样本，至少需 2 点计算变化'],
+      segments: [],
+      source: LS_SOURCE_LABEL,
+    };
+  }
+
+  const partialReasons: string[] = [];
+  if (corruptLines > 0) {
+    partialReasons.push(`存在 ${corruptLines} 条损坏采样记录`);
+  }
+  if (samples[0].tsMs - startMs > MAX_GAP_MS) {
+    partialReasons.push('起始边界存在采样缺口');
+  }
+  if (endMs - samples[samples.length - 1].tsMs > MAX_GAP_MS) {
+    partialReasons.push('结束边界存在采样缺口');
+  }
+
+  // Split into segments across reset boundary, session restart, or unexpected upward jump.
+  const rawRuns: QuotaSample[][] = [[samples[0]]];
+  let hasResetBoundary = false;
+  let hasSessionGap = false;
+  let hasAmbiguousJump = false;
+
+  for (let i = 1; i < samples.length; i++) {
+    const prev = samples[i - 1];
+    const curr = samples[i];
+    const bothIdleFull = prev.remainingPercent >= 100 && curr.remainingPercent >= 100;
+    const resetChanged =
+      !bothIdleFull &&
+      prev.resetTimeMs !== null &&
+      curr.resetTimeMs !== null &&
+      Math.abs(curr.resetTimeMs - prev.resetTimeMs) > 60_000;
+    const upwardJump = curr.remainingPercent > prev.remainingPercent + 0.5;
+    const sessionChanged = curr.sessionSeq !== prev.sessionSeq;
+    const timeGap = curr.tsMs - prev.tsMs > MAX_GAP_MS;
+
+    if (resetChanged || upwardJump || sessionChanged) {
+      if (resetChanged) hasResetBoundary = true;
+      if (upwardJump && !resetChanged) hasAmbiguousJump = true;
+      if (sessionChanged) hasSessionGap = true;
+      rawRuns.push([curr]);
+    } else {
+      if (timeGap) {
+        partialReasons.push('周期内存在采样间隔缺口');
+      }
+      rawRuns[rawRuns.length - 1].push(curr);
+    }
+  }
+
+  if (hasResetBoundary) partialReasons.push('跨越额度重置周期（已分段）');
+  if (hasSessionGap) partialReasons.push('采样期间服务重启或中断');
+  if (hasAmbiguousJump) partialReasons.push('检测到重置时间异常回弹，仅分段展示');
+
+  const segments: CycleSegment[] = rawRuns.map((run, idx) => {
+    const first = run[0];
+    const last = run[run.length - 1];
+    // Consumed percentage points = startRemaining - endRemaining (positive = consumed, negative = restored)
+    const deltaPp = round1(first.remainingPercent - last.remainingPercent);
+    return {
+      index: idx + 1,
+      startMs: first.tsMs,
+      endMs: last.tsMs,
+      startPercent: round1(first.remainingPercent),
+      endPercent: round1(last.remainingPercent),
+      deltaPp,
+      resetTimeMs: last.resetTimeMs,
+      sampleCount: run.length,
+      isPartial: run.length < 2 || hasSessionGap || hasAmbiguousJump,
+    };
+  });
+
+  // If there was an ambiguous jump without explicit reset change, don't sum across segments.
+  const validSegments = segments.filter((s) => s.sampleCount >= 2 && s.deltaPp >= 0);
+  let totalDeltaPp: number | null = null;
+  if (!hasAmbiguousJump && validSegments.length > 0) {
+    totalDeltaPp = round1(validSegments.reduce((acc, seg) => acc + seg.deltaPp, 0));
+  } else if (segments.length === 1) {
+    totalDeltaPp = segments[0].deltaPp;
+  }
+
+  const isPartial =
+    partialReasons.length > 0 ||
+    segments.some((s) => s.sampleCount < 2) ||
+    totalDeltaPp === null;
+
+  return {
+    groupKey,
+    groupLabel,
+    status: totalDeltaPp === null ? 'unavailable' : isPartial ? 'partial' : 'ok',
+    deltaPp: totalDeltaPp,
+    sampleCount: samples.length,
+    isPartial,
+    partialReasons: Array.from(new Set(partialReasons)),
+    segments,
+    source: LS_SOURCE_LABEL,
+  };
+}

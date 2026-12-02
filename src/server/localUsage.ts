@@ -1,0 +1,1074 @@
+import { createRequire } from 'node:module';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type {
+  AntigravityPlanKey,
+  ConversationRankItem,
+  ConversationUsageSummary,
+  DailyUsageBucket,
+  HeatmapBucket,
+  InlineDisplayMode,
+  ModelDialBenchmarkEntry,
+  ModelUsageSummary,
+  QuotaEstimateResult,
+  QuotaWindowKind,
+  RangePreset,
+  RangeUsageSummary,
+  SparklinePoint,
+  TurnUsageSummary,
+  UsageRecord,
+} from '../shared/types.js';
+import { estimateQuotaUsage } from './modelDial.js';
+import {
+  calculateApiEquivalentUsd,
+  GOOGLE_AI_STUDIO_PRICING_SOURCE,
+  PRICING_VERIFIED_AT,
+} from './pricing.js';
+import {
+  decodeProtoFields,
+  protoFirstNumber,
+  protoMilliseconds,
+  protoNested,
+  protoString,
+} from './protobuf.js';
+
+const KNOWN_MODEL_ENUMS = new Map<number, string>([
+  [342, 'GPT-OSS 120B (Medium)'],
+  [1016, 'Gemini 3.1 Pro (High)'],
+  [1026, 'Claude Opus 4.6 (Thinking)'],
+  [1035, 'Claude Sonnet 4.6 (Thinking)'],
+  [1071, 'Gemini 3.6 Flash (High)'],
+  [1132, 'Gemini 3.5 Flash (High)'],
+  [1298, 'Gemini 3.7 Flash'],
+  [1318, 'Gemini 3.8 Flash'],
+  [1319, 'Gemini 3.8 Flash (Medium)'],
+  [1320, 'Gemini 3.8 Flash'],
+  [1401, 'Claude Opus 5.5 (Medium)'],
+  [1402, 'Claude Opus 5.5 (High)'],
+  [1417, 'Gemini 4 Argon (High)'],
+  [1418, 'Gemini 4 Argon (Medium)'],
+  [1419, 'Gemini 4 Argon (Low)'],
+  [1427, 'Gemini 4 Carbon (High)'],
+  [1437, 'Gemini 4 Carbon (Medium)'],
+  [1525, 'Gemini 4 Hydrogen (High)'],
+  [1526, 'Gemini 4 Hydrogen (Medium)'],
+  [1528, 'Gemini 4 Hydrogen (XHigh)'],
+  [1530, 'Gemini 4 Hydrogen (High)'],
+  [1532, 'Gemini 4 Neon (High)'],
+  [1533, 'Gemini 4 Neon (Medium)'],
+  [1535, 'Gemini 4 Neon (XHigh)'],
+  [1537, 'Orchestrator (Neon)'],
+  [1668, 'Orchestrator (Argon)'],
+  [1669, 'Gemini 4 Hydrogen (Orchestrator)'],
+]);
+
+export const LOCAL_USAGE_SOURCE = 'Antigravity 本机对话数值记录 (~/.gemini/antigravity/conversations/*.db)';
+const VALID_CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+const USER_INPUT_STEP_TYPE = 14;
+const MAX_FILE_CACHE_ENTRIES = 200;
+
+interface SqliteStatement {
+  all: (...args: unknown[]) => Array<Record<string, unknown>>;
+}
+
+interface SqliteDatabase {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => SqliteStatement;
+  close: () => void;
+}
+
+type DatabaseSyncConstructor = new (path: string, options: { readOnly: boolean }) => SqliteDatabase;
+
+let cachedDbCtor: DatabaseSyncConstructor | null | undefined;
+
+function getDatabaseSync(): DatabaseSyncConstructor | null {
+  if (cachedDbCtor !== undefined) return cachedDbCtor;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = (process.getBuiltinModule?.('node:sqlite') ?? req('node:sqlite')) as {
+      DatabaseSync?: DatabaseSyncConstructor;
+    };
+    cachedDbCtor = mod?.DatabaseSync ?? null;
+  } catch {
+    cachedDbCtor = null;
+  }
+  return cachedDbCtor;
+}
+
+function decodeStepIndices(rawValues: Array<number | Uint8Array> | undefined): number[] {
+  if (!rawValues) return [];
+  const out: number[] = [];
+  for (const val of rawValues) {
+    if (typeof val === 'number') {
+      out.push(val);
+      continue;
+    }
+    let acc = 0;
+    let shift = 0;
+    for (const byte of val) {
+      acc |= (byte & 127) << shift;
+      if ((byte & 128) === 0) {
+        out.push(acc);
+        acc = 0;
+        shift = 0;
+      } else {
+        shift += 7;
+      }
+    }
+  }
+  return out;
+}
+
+function extractRequestId(chatMap: ReturnType<typeof decodeProtoFields>): string {
+  for (const rawEntry of chatMap.get(20) ?? []) {
+    if (!(rawEntry instanceof Uint8Array)) continue;
+    const entry = decodeProtoFields(rawEntry);
+    if (protoString(entry, 1) === 'request_id') {
+      return protoString(entry, 2);
+    }
+  }
+  return '';
+}
+
+function localDateKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function listLocalDatesInRange(startMs: number, endMs: number): string[] {
+  if (endMs < startMs) return [];
+  const start = new Date(startMs);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(endMs);
+  end.setHours(0, 0, 0, 0);
+  const out: string[] = [];
+  const cursor = new Date(start.getTime());
+  while (cursor.getTime() <= end.getTime()) {
+    out.push(localDateKey(cursor.getTime()));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return out;
+}
+
+interface ParsedDbData {
+  stamp: string;
+  cascadeId: string;
+  userStepIndices: number[];
+  stepTimes: Map<number, number>;
+  records: UsageRecord[];
+  missingTimestampCount: number;
+}
+
+interface AggregatedUsage {
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  cacheHitPercent: number | null;
+  apiEquivalentUsd: number | null;
+  apiEquivalentStatus: 'ok' | 'partial' | 'zero' | 'unavailable';
+  unpricedModels: string[];
+  models: ModelUsageSummary[];
+  dailyBuckets: DailyUsageBucket[];
+}
+
+function aggregateRecords(records: UsageRecord[], dateKeys: string[] = []): AggregatedUsage {
+  const modelMap = new Map<string, ModelUsageSummary>();
+  const dayMap = new Map<string, DailyUsageBucket>();
+  for (const dateKey of dateKeys) {
+    dayMap.set(dateKey, {
+      dateKey,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      apiEquivalentUsd: 0,
+      isPartialPricing: false,
+    });
+  }
+
+  let inputTokens = 0;
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+  let thinkingTokens = 0;
+  let totalTokens = 0;
+  let pricedUsdSum = 0;
+  let hasPriced = false;
+  const unpricedSet = new Set<string>();
+
+  for (const rec of records) {
+    inputTokens += rec.inputTokens;
+    cacheReadTokens += rec.cacheReadTokens;
+    outputTokens += rec.outputTokens;
+    thinkingTokens += rec.thinkingTokens;
+    totalTokens += rec.totalTokens;
+
+    const eq = calculateApiEquivalentUsd(
+      rec.model,
+      rec.inputTokens,
+      rec.cacheReadTokens,
+      rec.outputTokens,
+    );
+
+    let mEntry = modelMap.get(rec.model);
+    if (!mEntry) {
+      mEntry = {
+        model: rec.model,
+        requestCount: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 0,
+        cacheHitPercent: null,
+        apiEquivalentUsd: eq ? 0 : null,
+        pricingStatus: eq ? 'priced' : 'unpriced',
+        pricingSource: eq ? eq.source : null,
+      };
+      modelMap.set(rec.model, mEntry);
+    }
+
+    mEntry.requestCount += 1;
+    mEntry.inputTokens += rec.inputTokens;
+    mEntry.cacheReadTokens += rec.cacheReadTokens;
+    mEntry.outputTokens += rec.outputTokens;
+    mEntry.thinkingTokens += rec.thinkingTokens;
+    mEntry.totalTokens += rec.totalTokens;
+
+    if (eq) {
+      hasPriced = true;
+      pricedUsdSum += eq.usd;
+      mEntry.apiEquivalentUsd = (mEntry.apiEquivalentUsd ?? 0) + eq.usd;
+    } else {
+      unpricedSet.add(rec.model);
+    }
+
+    if (dayMap.size > 0) {
+      const dk = localDateKey(rec.timestampMs);
+      const dayBucket = dayMap.get(dk);
+      if (dayBucket) {
+        dayBucket.inputTokens += rec.inputTokens;
+        dayBucket.cacheReadTokens += rec.cacheReadTokens;
+        dayBucket.outputTokens += rec.outputTokens;
+        dayBucket.totalTokens += rec.totalTokens;
+        if (eq) {
+          dayBucket.apiEquivalentUsd = (dayBucket.apiEquivalentUsd ?? 0) + eq.usd;
+        } else {
+          dayBucket.isPartialPricing = true;
+        }
+      }
+    }
+  }
+
+  const models = Array.from(modelMap.values())
+    .map((m) => {
+      const totalIn = m.inputTokens + m.cacheReadTokens;
+      return {
+        ...m,
+        cacheHitPercent: totalIn > 0 ? Number(((m.cacheReadTokens / totalIn) * 100).toFixed(1)) : null,
+        apiEquivalentUsd: m.apiEquivalentUsd !== null ? Number(m.apiEquivalentUsd.toFixed(4)) : null,
+      };
+    })
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const dailyBuckets = Array.from(dayMap.values()).map((d) => ({
+    ...d,
+    apiEquivalentUsd:
+      d.totalTokens === 0
+        ? 0
+        : d.apiEquivalentUsd !== null
+          ? Number(d.apiEquivalentUsd.toFixed(4))
+          : null,
+  }));
+
+  const totalIn = inputTokens + cacheReadTokens;
+  const cacheHitPercent = totalIn > 0 ? Number(((cacheReadTokens / totalIn) * 100).toFixed(1)) : null;
+
+  let apiEquivalentStatus: AggregatedUsage['apiEquivalentStatus'] = 'unavailable';
+  let apiEquivalentUsd: number | null = null;
+  if (records.length === 0) {
+    apiEquivalentStatus = 'zero';
+    apiEquivalentUsd = 0;
+  } else if (hasPriced && unpricedSet.size === 0) {
+    apiEquivalentStatus = 'ok';
+    apiEquivalentUsd = Number(pricedUsdSum.toFixed(4));
+  } else if (hasPriced && unpricedSet.size > 0) {
+    apiEquivalentStatus = 'partial';
+    apiEquivalentUsd = Number(pricedUsdSum.toFixed(4));
+  } else {
+    apiEquivalentStatus = 'unavailable';
+    apiEquivalentUsd = null;
+  }
+
+  return {
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    thinkingTokens,
+    totalTokens,
+    cacheHitPercent,
+    apiEquivalentUsd,
+    apiEquivalentStatus,
+    unpricedModels: Array.from(unpricedSet),
+    models,
+    dailyBuckets,
+  };
+}
+
+export class LocalUsageReader {
+  private readonly conversationsDir: string;
+  private readonly fileCache = new Map<string, ParsedDbData>();
+
+  constructor(appDataDir = join(homedir(), '.gemini', 'antigravity')) {
+    this.conversationsDir = join(appDataDir, 'conversations');
+  }
+
+  private fileStamp(dbPath: string): string {
+    const parts: string[] = [];
+    for (const target of [dbPath, `${dbPath}-wal`]) {
+      try {
+        const s = statSync(target);
+        parts.push(`${s.mtimeMs}:${s.size}`);
+      } catch {
+        parts.push('');
+      }
+    }
+    return parts.join('|');
+  }
+
+  private maxMtimeWithWal(dbPath: string): number {
+    const s = statSync(dbPath);
+    let maxMtime = s.mtimeMs;
+    try {
+      const walStat = statSync(`${dbPath}-wal`);
+      if (walStat.mtimeMs > maxMtime) maxMtime = walStat.mtimeMs;
+    } catch {
+      // No WAL file
+    }
+    return maxMtime;
+  }
+
+  private setCacheEntry(dbPath: string, data: ParsedDbData): void {
+    this.fileCache.delete(dbPath);
+    this.fileCache.set(dbPath, data);
+    while (this.fileCache.size > MAX_FILE_CACHE_ENTRIES) {
+      const oldestKey = this.fileCache.keys().next().value;
+      if (!oldestKey) break;
+      this.fileCache.delete(oldestKey);
+    }
+  }
+
+  private readConversationDb(
+    DatabaseSync: DatabaseSyncConstructor,
+    dbPath: string,
+    conversationId: string,
+  ): ParsedDbData {
+    const stamp = this.fileStamp(dbPath);
+    const cached = this.fileCache.get(dbPath);
+    if (cached && cached.stamp === stamp) {
+      this.fileCache.delete(dbPath);
+      this.fileCache.set(dbPath, cached);
+      return cached;
+    }
+
+    let db: SqliteDatabase | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000;');
+
+      let cascadeId = conversationId;
+      try {
+        const metaRow = db.prepare('SELECT cascade_id FROM trajectory_meta LIMIT 1').all()[0];
+        if (typeof metaRow?.cascade_id === 'string' && metaRow.cascade_id.trim()) {
+          cascadeId = metaRow.cascade_id.trim();
+        }
+      } catch {
+        // Ignore if trajectory_meta missing
+      }
+
+      const stepTimes = new Map<number, number>();
+      const userStepIndices: number[] = [];
+      for (const row of db.prepare('SELECT idx, step_type, metadata FROM steps ORDER BY idx').all()) {
+        if (typeof row.idx !== 'number') continue;
+        if (row.step_type === USER_INPUT_STEP_TYPE) {
+          userStepIndices.push(row.idx);
+        }
+        if (!(row.metadata instanceof Uint8Array)) continue;
+        try {
+          const metaMap = decodeProtoFields(row.metadata);
+          const createdMs = protoMilliseconds(
+            metaMap.get(1)?.[0] instanceof Uint8Array ? (metaMap.get(1)![0] as Uint8Array) : null,
+          );
+          if (createdMs !== null) {
+            stepTimes.set(row.idx, createdMs);
+          }
+        } catch {
+          // Ignore malformed step metadata
+        }
+      }
+
+      const records: UsageRecord[] = [];
+      let missingTimestampCount = 0;
+
+      for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all()) {
+        if (typeof row.idx !== 'number' || !(row.data instanceof Uint8Array)) continue;
+        try {
+          const gen = decodeProtoFields(row.data);
+          const chat = protoNested(gen, 1);
+          const usage = protoNested(chat, 4);
+          const inputTokens = Math.max(0, protoFirstNumber(usage, 2, 0));
+          const cacheReadTokens = Math.max(0, protoFirstNumber(usage, 5, 0));
+          const outputTokens = Math.max(0, protoFirstNumber(usage, 3, 0));
+          const thinkingTokens = Math.max(0, protoFirstNumber(usage, 9, 0));
+          const totalTokens = inputTokens + cacheReadTokens + outputTokens;
+
+          const modelEnum = protoFirstNumber(chat, 3, 0);
+          const modelName =
+            protoString(chat, 21) ||
+            protoString(chat, 19) ||
+            KNOWN_MODEL_ENUMS.get(modelEnum) ||
+            (modelEnum ? `model-${modelEnum}` : '');
+
+          if (!modelName && totalTokens === 0) continue;
+
+          const stepIndices = decodeStepIndices(gen.get(2));
+          const stepIndex = stepIndices.length > 0 ? Math.min(...stepIndices) : null;
+          const timestamps = stepIndices
+            .map((si) => stepTimes.get(si))
+            .filter((t): t is number => typeof t === 'number' && Number.isFinite(t));
+
+          if (timestamps.length === 0) {
+            if (totalTokens > 0) missingTimestampCount++;
+            continue;
+          }
+
+          const timestampMs = Math.min(...timestamps);
+          const requestId = extractRequestId(chat);
+          const executionId = protoString(gen, 4);
+          const id = requestId || `${conversationId}:${executionId}:${row.idx}:${timestampMs}`;
+
+          records.push({
+            id,
+            conversationId,
+            stepIndex,
+            timestampMs,
+            model: modelName || 'unknown',
+            inputTokens,
+            cacheReadTokens,
+            outputTokens,
+            thinkingTokens,
+            totalTokens,
+          });
+        } catch {
+          // Skip incomplete generation row
+        }
+      }
+
+      const result: ParsedDbData = {
+        stamp,
+        cascadeId,
+        userStepIndices,
+        stepTimes,
+        records,
+        missingTimestampCount,
+      };
+      this.setCacheEntry(dbPath, result);
+      return result;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+
+  private collectAllFilesForConversation(
+    DatabaseSync: DatabaseSyncConstructor,
+    conversationId: string,
+  ): { primary: ParsedDbData | null; children: ParsedDbData[] } {
+    if (!VALID_CONV_ID_RE.test(conversationId) || !existsSync(this.conversationsDir)) {
+      return { primary: null, children: [] };
+    }
+    const primaryPath = join(this.conversationsDir, `${conversationId}.db`);
+    let primary: ParsedDbData | null = null;
+    if (existsSync(primaryPath)) {
+      try {
+        primary = this.readConversationDb(DatabaseSync, primaryPath, conversationId);
+      } catch {
+        primary = null;
+      }
+    }
+
+    const children: ParsedDbData[] = [];
+    if (!primary) return { primary: null, children };
+
+    // Also include any child subagent DBs referencing this conversation's cascade_id
+    const primaryMinTs = primary.records.length > 0 ? primary.records[0].timestampMs : 0;
+    try {
+      for (const fileName of readdirSync(this.conversationsDir)) {
+        if (!/^[\w-]+\.db$/.test(fileName)) continue;
+        const id = fileName.slice(0, -3);
+        if (id === conversationId) continue;
+        const dbPath = join(this.conversationsDir, fileName);
+        if (primaryMinTs > 0) {
+          try {
+            if (this.maxMtimeWithWal(dbPath) < primaryMinTs - 60_000) continue;
+          } catch {
+            continue;
+          }
+        }
+        try {
+          const parsed = this.readConversationDb(DatabaseSync, dbPath, id);
+          if (parsed.cascadeId === conversationId) {
+            children.push(parsed);
+          }
+        } catch {
+          // Ignore unreadable sibling db
+        }
+      }
+    } catch {
+      // Ignore readdir failure
+    }
+
+    return { primary, children };
+  }
+
+  summarizeRange(
+    preset: RangePreset,
+    startMs: number,
+    endMs: number,
+    benchmarkEntries: ModelDialBenchmarkEntry[] = [],
+    planKey: AntigravityPlanKey = 'pro',
+    windowKind: QuotaWindowKind = '5h',
+  ): RangeUsageSummary {
+    const pricingSource = `${GOOGLE_AI_STUDIO_PRICING_SOURCE} (核对 ${PRICING_VERIFIED_AT})`;
+    const DatabaseSync = getDatabaseSync();
+
+    if (!DatabaseSync) {
+      return emptyUnavailableSummary(
+        preset,
+        startMs,
+        endMs,
+        '当前 Node 运行时不支持 node:sqlite，无法读取本机对话记录',
+        pricingSource,
+        planKey,
+        windowKind,
+      );
+    }
+
+    if (!existsSync(this.conversationsDir)) {
+      return emptyUnavailableSummary(
+        preset,
+        startMs,
+        endMs,
+        `未找到本机对话记录目录 (${this.conversationsDir})`,
+        pricingSource,
+        planKey,
+        windowKind,
+      );
+    }
+
+    let dbFiles: string[];
+    try {
+      dbFiles = readdirSync(this.conversationsDir).filter((name) => /^[\w-]+\.db$/.test(name));
+    } catch {
+      return emptyUnavailableSummary(
+        preset,
+        startMs,
+        endMs,
+        '无法读取本机对话记录目录',
+        pricingSource,
+        planKey,
+        windowKind,
+      );
+    }
+
+    const livePaths = new Set(dbFiles.map((name) => join(this.conversationsDir, name)));
+    for (const cachedPath of Array.from(this.fileCache.keys())) {
+      if (!livePaths.has(cachedPath)) {
+        this.fileCache.delete(cachedPath);
+      }
+    }
+
+    const nowRefMs = Math.max(endMs, Date.now());
+    const gridStartDate = new Date(nowRefMs);
+    const curDow = gridStartDate.getDay(); // 0 (Sun) .. 6 (Sat)
+    const diffToMon = curDow === 0 ? 6 : curDow - 1;
+    gridStartDate.setHours(0, 0, 0, 0);
+    gridStartDate.setDate(gridStartDate.getDate() - diffToMon - 31 * 7);
+    const heatmapStartMs = gridStartDate.getTime();
+    const scanCutoffMs = Math.min(startMs, heatmapStartMs) - 60_000;
+
+    const dedup = new Map<string, UsageRecord>();
+    const heatmapDedup = new Map<string, UsageRecord>();
+    const dbCascadeMap = new Map<string, string>();
+    let scannedFiles = 0;
+    let unreadableFiles = 0;
+    let missingTimestampRecords = 0;
+
+    for (const fileName of dbFiles) {
+      const dbPath = join(this.conversationsDir, fileName);
+      try {
+        if (this.maxMtimeWithWal(dbPath) < scanCutoffMs) continue;
+      } catch {
+        unreadableFiles++;
+        continue;
+      }
+
+      try {
+        const convId = fileName.slice(0, -3);
+        const res = this.readConversationDb(DatabaseSync, dbPath, convId);
+        scannedFiles++;
+        dbCascadeMap.set(convId, res.cascadeId || convId);
+        missingTimestampRecords += res.missingTimestampCount;
+        for (const rec of res.records) {
+          if (rec.timestampMs > startMs && rec.timestampMs <= endMs) {
+            if (!dedup.has(rec.id)) dedup.set(rec.id, rec);
+          }
+          if (rec.timestampMs >= heatmapStartMs && rec.timestampMs <= nowRefMs) {
+            if (!heatmapDedup.has(rec.id)) heatmapDedup.set(rec.id, rec);
+          }
+        }
+      } catch {
+        unreadableFiles++;
+      }
+    }
+
+    if (scannedFiles === 0 && unreadableFiles > 0) {
+      return emptyUnavailableSummary(
+        preset,
+        startMs,
+        endMs,
+        `本机对话数据库读取失败 (${unreadableFiles} 个文件不可读)`,
+        pricingSource,
+        planKey,
+        windowKind,
+      );
+    }
+
+    const records = Array.from(dedup.values());
+    const dateKeys = listLocalDatesInRange(startMs, endMs);
+    const agg = aggregateRecords(records, dateKeys);
+    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0);
+    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0);
+    const estimate = windowKind === 'weekly' ? estimateWeekly : estimate5h;
+
+    if (dateKeys.length > 1 && agg.dailyBuckets.length > 0) {
+      const recordsByDay = new Map<string, UsageRecord[]>();
+      for (const rec of records) {
+        const dk = localDateKey(rec.timestampMs);
+        const arr = recordsByDay.get(dk);
+        if (arr) arr.push(rec);
+        else recordsByDay.set(dk, [rec]);
+      }
+      for (const bucket of agg.dailyBuckets) {
+        const dayRecs = recordsByDay.get(bucket.dateKey) ?? [];
+        const dayModels = dayRecs.length > 0 ? aggregateRecords(dayRecs).models : [];
+        bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0);
+        bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0);
+      }
+    }
+
+    // Build 16-bin sparkline across [startMs, endMs]
+    const BIN_COUNT = 16;
+    const spanMs = Math.max(1, endMs - startMs);
+    const binRecords: UsageRecord[][] = Array.from({ length: BIN_COUNT }, () => []);
+    for (const rec of records) {
+      const rawIdx = Math.floor(((rec.timestampMs - startMs) / spanMs) * BIN_COUNT);
+      const idx = Math.max(0, Math.min(BIN_COUNT - 1, rawIdx));
+      binRecords[idx].push(rec);
+    }
+    const sparkline: SparklinePoint[] = binRecords.map((recs, idx) => {
+      const bStart = startMs + Math.round((spanMs * idx) / BIN_COUNT);
+      const bEnd = startMs + Math.round((spanMs * (idx + 1)) / BIN_COUNT);
+      if (recs.length === 0) {
+        return { startMs: bStart, endMs: bEnd, requestCount: 0, totalTokens: 0, apiEquivalentUsd: 0, estPercent: 0 };
+      }
+      const bAgg = aggregateRecords(recs);
+      const bEst = estimateQuotaUsage(bAgg.models, benchmarkEntries, planKey, windowKind, true);
+      const midPct =
+        bEst.minPercent !== null && bEst.maxPercent !== null
+          ? Number(((bEst.minPercent + bEst.maxPercent) / 2).toFixed(2))
+          : 0;
+      return {
+        startMs: bStart,
+        endMs: bEnd,
+        requestCount: recs.length,
+        totalTokens: bAgg.totalTokens,
+        apiEquivalentUsd: bAgg.apiEquivalentUsd ?? 0,
+        estPercent: midPct,
+      };
+    });
+
+    // Build 12-week Mon-aligned heatmap buckets ending at nowRefMs
+    const heatmapKeys = listLocalDatesInRange(heatmapStartMs, nowRefMs);
+    const heatmapMap = new Map<string, HeatmapBucket>();
+    for (const dk of heatmapKeys) {
+      heatmapMap.set(dk, { dateKey: dk, requestCount: 0, totalTokens: 0, apiEquivalentUsd: 0 });
+    }
+    for (const rec of heatmapDedup.values()) {
+      const dk = localDateKey(rec.timestampMs);
+      const hb = heatmapMap.get(dk);
+      if (!hb) continue;
+      hb.requestCount += 1;
+      hb.totalTokens += rec.totalTokens;
+      const eq = calculateApiEquivalentUsd(rec.model, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+      if (eq) {
+        hb.apiEquivalentUsd += eq.usd;
+      }
+    }
+    const heatmapBuckets: HeatmapBucket[] = Array.from(heatmapMap.values()).map((b) => ({
+      ...b,
+      apiEquivalentUsd: Number(b.apiEquivalentUsd.toFixed(4)),
+    }));
+
+    const byRootConv = new Map<string, { recs: UsageRecord[]; lastActivityMs: number }>();
+    for (const rec of records) {
+      const rootId = dbCascadeMap.get(rec.conversationId) ?? rec.conversationId;
+      const entry = byRootConv.get(rootId);
+      if (entry) {
+        entry.recs.push(rec);
+        if (rec.timestampMs > entry.lastActivityMs) entry.lastActivityMs = rec.timestampMs;
+      } else {
+        byRootConv.set(rootId, { recs: [rec], lastActivityMs: rec.timestampMs });
+      }
+    }
+    const topConversations: ConversationRankItem[] = Array.from(byRootConv.entries())
+      .map(([conversationId, entry]) => {
+        const convAgg = aggregateRecords(entry.recs);
+        return {
+          conversationId,
+          requestCount: entry.recs.length,
+          totalTokens: convAgg.totalTokens,
+          apiEquivalentUsd: convAgg.apiEquivalentUsd,
+          apiEquivalentStatus: convAgg.apiEquivalentStatus,
+          estimate5h: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, '5h', entry.recs.length > 0),
+          estimateWeekly: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, 'weekly', entry.recs.length > 0),
+          lastActivityMs: entry.lastActivityMs,
+        };
+      })
+      .sort((a, b) => b.totalTokens - a.totalTokens || b.lastActivityMs - a.lastActivityMs)
+      .slice(0, 8);
+
+    return {
+      preset,
+      startMs,
+      endMs,
+      status: records.length === 0 ? 'zero' : 'ok',
+      unavailableReason: null,
+      source: LOCAL_USAGE_SOURCE,
+      totalRequests: records.length,
+      inputTokens: agg.inputTokens,
+      cacheReadTokens: agg.cacheReadTokens,
+      outputTokens: agg.outputTokens,
+      thinkingTokens: agg.thinkingTokens,
+      totalTokens: agg.totalTokens,
+      cacheHitPercent: agg.cacheHitPercent,
+      apiEquivalentUsd: agg.apiEquivalentUsd,
+      apiEquivalentStatus: agg.apiEquivalentStatus,
+      apiPricingSource: pricingSource,
+      unpricedModels: agg.unpricedModels,
+      estimate,
+      estimate5h,
+      estimateWeekly,
+      models: agg.models,
+      dailyBuckets: agg.dailyBuckets,
+      sparkline,
+      heatmapBuckets,
+      topConversations,
+      scannedFiles,
+      unreadableFiles,
+      missingTimestampRecords,
+    };
+  }
+
+  summarizeConversation(
+    conversationId: string,
+    benchmarkEntries: ModelDialBenchmarkEntry[] = [],
+    planKey: AntigravityPlanKey = 'pro',
+    windowKind: QuotaWindowKind = '5h',
+    displayMode: InlineDisplayMode = 'both',
+  ): ConversationUsageSummary {
+    const DatabaseSync = getDatabaseSync();
+    if (!DatabaseSync || !VALID_CONV_ID_RE.test(conversationId)) {
+      const u5 = unavailableEstimate(planKey, '5h', '无法读取会话数据库');
+      const uw = unavailableEstimate(planKey, 'weekly', '无法读取会话数据库');
+      return {
+        conversationId,
+        status: 'unavailable',
+        unavailableReason: '无法读取会话数据库',
+        requestCount: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        apiEquivalentUsd: null,
+        apiEquivalentStatus: 'unavailable',
+        unpricedModels: [],
+        displayMode,
+        estimate: windowKind === 'weekly' ? uw : u5,
+        estimate5h: u5,
+        estimateWeekly: uw,
+        models: [],
+      };
+    }
+
+    const { primary, children } = this.collectAllFilesForConversation(DatabaseSync, conversationId);
+    if (!primary) {
+      const u5 = unavailableEstimate(planKey, '5h', '未找到会话记录');
+      const uw = unavailableEstimate(planKey, 'weekly', '未找到会话记录');
+      return {
+        conversationId,
+        status: 'unavailable',
+        unavailableReason: '本机暂无该会话的统计数据库',
+        requestCount: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        apiEquivalentUsd: null,
+        apiEquivalentStatus: 'unavailable',
+        unpricedModels: [],
+        displayMode,
+        estimate: windowKind === 'weekly' ? uw : u5,
+        estimate5h: u5,
+        estimateWeekly: uw,
+        models: [],
+      };
+    }
+
+    const dedup = new Map<string, UsageRecord>();
+    for (const src of [primary, ...children]) {
+      for (const rec of src.records) {
+        if (!dedup.has(rec.id)) dedup.set(rec.id, rec);
+      }
+    }
+
+    const records = Array.from(dedup.values());
+    const agg = aggregateRecords(records);
+    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0);
+    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0);
+
+    return {
+      conversationId,
+      status: records.length === 0 ? 'zero' : 'ok',
+      unavailableReason: null,
+      requestCount: records.length,
+      inputTokens: agg.inputTokens,
+      cacheReadTokens: agg.cacheReadTokens,
+      outputTokens: agg.outputTokens,
+      totalTokens: agg.totalTokens,
+      apiEquivalentUsd: agg.apiEquivalentUsd,
+      apiEquivalentStatus: agg.apiEquivalentStatus,
+      unpricedModels: agg.unpricedModels,
+      displayMode,
+      estimate: windowKind === 'weekly' ? estimateWeekly : estimate5h,
+      estimate5h,
+      estimateWeekly,
+      models: agg.models,
+    };
+  }
+
+  summarizeTurns(
+    conversationId: string,
+    turnIndices: number[],
+    benchmarkEntries: ModelDialBenchmarkEntry[] = [],
+    planKey: AntigravityPlanKey = 'pro',
+    windowKind: QuotaWindowKind = '5h',
+    displayMode: InlineDisplayMode = 'both',
+  ): TurnUsageSummary[] {
+    const DatabaseSync = getDatabaseSync();
+    if (!DatabaseSync || !VALID_CONV_ID_RE.test(conversationId)) {
+      const u5 = unavailableEstimate(planKey, '5h', '无本机记录');
+      const uw = unavailableEstimate(planKey, 'weekly', '无本机记录');
+      return turnIndices.map((turnIndex) => ({
+        turnIndex,
+        status: 'unavailable',
+        requestCount: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        apiEquivalentUsd: null,
+        apiEquivalentStatus: 'unavailable',
+        displayMode,
+        estimate: windowKind === 'weekly' ? uw : u5,
+        estimate5h: u5,
+        estimateWeekly: uw,
+      }));
+    }
+
+    const { primary, children } = this.collectAllFilesForConversation(DatabaseSync, conversationId);
+    if (!primary || primary.userStepIndices.length === 0) {
+      const u5 = unavailableEstimate(planKey, '5h', '无轮次记录');
+      const uw = unavailableEstimate(planKey, 'weekly', '无轮次记录');
+      return turnIndices.map((turnIndex) => ({
+        turnIndex,
+        status: 'unavailable',
+        requestCount: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        apiEquivalentUsd: null,
+        apiEquivalentStatus: 'unavailable',
+        displayMode,
+        estimate: windowKind === 'weekly' ? uw : u5,
+        estimate5h: u5,
+        estimateWeekly: uw,
+      }));
+    }
+
+    const starts = primary.userStepIndices;
+    const turnRecords = new Map<number, Map<string, UsageRecord>>();
+    for (let i = 0; i < starts.length; i++) {
+      turnRecords.set(i, new Map());
+    }
+
+    const assignPrimaryTurn = (stepIndex: number | null): number => {
+      if (stepIndex === null) return -1;
+      for (let i = starts.length - 1; i >= 0; i--) {
+        if (stepIndex >= starts[i]) return i;
+      }
+      return -1;
+    };
+
+    for (const rec of primary.records) {
+      const ti = assignPrimaryTurn(rec.stepIndex);
+      if (ti >= 0) {
+        const map = turnRecords.get(ti)!;
+        if (!map.has(rec.id)) map.set(rec.id, rec);
+      }
+    }
+
+    if (children.length > 0) {
+      const turnStartTimes = starts.map((s) => primary.stepTimes.get(s) ?? 0);
+      for (const child of children) {
+        for (const rec of child.records) {
+          let ti = -1;
+          for (let i = turnStartTimes.length - 1; i >= 0; i--) {
+            if (turnStartTimes[i] > 0 && rec.timestampMs >= turnStartTimes[i]) {
+              ti = i;
+              break;
+            }
+          }
+          if (ti >= 0) {
+            const map = turnRecords.get(ti)!;
+            if (!map.has(rec.id)) map.set(rec.id, rec);
+          }
+        }
+      }
+    }
+
+    return turnIndices.map((turnIndex) => {
+      const recMap = turnRecords.get(turnIndex);
+      if (!recMap) {
+        const u5 = unavailableEstimate(planKey, '5h', '无匹配轮次');
+        const uw = unavailableEstimate(planKey, 'weekly', '无匹配轮次');
+        return {
+          turnIndex,
+          status: 'unavailable',
+          requestCount: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          apiEquivalentUsd: null,
+          apiEquivalentStatus: 'unavailable',
+          displayMode,
+          estimate: windowKind === 'weekly' ? uw : u5,
+          estimate5h: u5,
+          estimateWeekly: uw,
+        };
+      }
+      const records = Array.from(recMap.values());
+      const agg = aggregateRecords(records);
+      const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0);
+      const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0);
+      return {
+        turnIndex,
+        status: records.length === 0 ? 'zero' : 'complete',
+        requestCount: records.length,
+        inputTokens: agg.inputTokens,
+        cacheReadTokens: agg.cacheReadTokens,
+        outputTokens: agg.outputTokens,
+        totalTokens: agg.totalTokens,
+        apiEquivalentUsd: agg.apiEquivalentUsd,
+        apiEquivalentStatus: agg.apiEquivalentStatus,
+        displayMode,
+        estimate: windowKind === 'weekly' ? estimateWeekly : estimate5h,
+        estimate5h,
+        estimateWeekly,
+      };
+    });
+  }
+}
+
+function unavailableEstimate(
+  planKey: AntigravityPlanKey,
+  windowKind: QuotaWindowKind,
+  reason: string,
+): QuotaEstimateResult {
+  return {
+    status: 'unavailable',
+    minPercent: null,
+    maxPercent: null,
+    tokenPercent: null,
+    apiPercent: null,
+    isIndirect: false,
+    isIncomplete: true,
+    unbenchmarkedModels: [],
+    planKey,
+    windowKind,
+    basisNote: reason,
+  };
+}
+
+function emptyUnavailableSummary(
+  preset: RangePreset,
+  startMs: number,
+  endMs: number,
+  reason: string,
+  pricingSource: string,
+  planKey: AntigravityPlanKey,
+  windowKind: QuotaWindowKind,
+): RangeUsageSummary {
+  const est5h = unavailableEstimate(planKey, '5h', reason);
+  const estWeekly = unavailableEstimate(planKey, 'weekly', reason);
+  return {
+    preset,
+    startMs,
+    endMs,
+    status: 'unavailable',
+    unavailableReason: reason,
+    source: LOCAL_USAGE_SOURCE,
+    totalRequests: 0,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    totalTokens: 0,
+    cacheHitPercent: null,
+    apiEquivalentUsd: null,
+    apiEquivalentStatus: 'unavailable',
+    apiPricingSource: pricingSource,
+    unpricedModels: [],
+    estimate: windowKind === 'weekly' ? estWeekly : est5h,
+    estimate5h: est5h,
+    estimateWeekly: estWeekly,
+    models: [],
+    dailyBuckets: [],
+    sparkline: [],
+    heatmapBuckets: [],
+    topConversations: [],
+    scannedFiles: 0,
+    unreadableFiles: 0,
+    missingTimestampRecords: 0,
+  };
+}

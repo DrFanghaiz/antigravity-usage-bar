@@ -1,0 +1,722 @@
+import type {
+  ConversationUsageSummary,
+  InlineDisplayMode,
+  QuotaEstimateResult,
+  TurnUsageSummary,
+} from '../shared/types.js';
+
+declare global {
+  interface Window {
+    __antibarRpc?: (payload: string) => void;
+    __antibarResolve?: (id: string, data: unknown) => void;
+    __antibarRefresh?: () => void;
+    __antibarCleanup?: () => void;
+    __antibarVersion?: string;
+    __antibarHash?: string;
+  }
+}
+
+const STYLE_ID = 'antibar-native-style';
+const CONV_WRAP_ID = 'antibar-conv-badge-wrap';
+const CONV_POP_ID = 'antibar-conv-popover';
+const SIDEBAR_NAV_ID = 'antibar-sidebar-nav';
+const PAGE_HOST_ID = 'antibar-page-host';
+const TURN_CLASS = 'ab-turn-est';
+
+function esc(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtCompactTokens(n: number): string {
+  if (!Number.isFinite(n)) return '不可用';
+  if (n === 0) return '0';
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
+  return n.toLocaleString('en-US');
+}
+
+function fmtUsd(usd: number | null, status: string): string {
+  if (status === 'zero') return '$0.00';
+  if (usd === null || status === 'unavailable') return '不可用';
+  const str = usd < 0.01 && usd > 0 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+  return status === 'partial' ? `≈ ${str} (部分)` : `≈ ${str}`;
+}
+
+function fmtEstimate(est: QuotaEstimateResult | null | undefined, compact = false): string {
+  if (!est || est.status === 'unavailable' || est.minPercent === null || est.maxPercent === null) {
+    return '不可用';
+  }
+  if (est.status === 'zero') return '0%';
+  const fmtNum = (v: number) => (v < 0.01 && v > 0 ? '<0.01' : v.toFixed(2));
+  const rangeStr =
+    Math.abs(est.maxPercent - est.minPercent) < 0.05
+      ? `${fmtNum((est.minPercent + est.maxPercent) / 2)}%`
+      : `${fmtNum(est.minPercent)}–${fmtNum(est.maxPercent)}%`;
+  if (compact) return `${est.isIndirect ? '≈ ' : ''}${rangeStr}`;
+  return rangeStr;
+}
+
+function planLabel(planKey: string): string {
+  if (planKey === 'ultra20x') return 'AI Ultra 20×';
+  if (planKey === 'ultra5x') return 'AI Ultra 5×';
+  return 'AI Pro';
+}
+
+function formatInlineEstimate(
+  mode: InlineDisplayMode,
+  est5h: QuotaEstimateResult,
+  estWeekly: QuotaEstimateResult,
+): string {
+  const fmtOne = (label: string, est: QuotaEstimateResult): string => {
+    if (est.status === 'zero') return `${label} 0%`;
+    if (est.status === 'unavailable') return `${label} 不可用`;
+    return `${label} ${fmtEstimate(est, true)}`;
+  };
+  if (mode === '5h') return fmtOne('5h', est5h);
+  if (mode === 'weekly') return fmtOne('周', estWeekly);
+  return `${fmtOne('5h', est5h)} / ${fmtOne('周', estWeekly)}`;
+}
+
+function activeConversationId(): string {
+  const m = location.pathname.match(/^\/c\/([a-zA-Z0-9_-]{4,128})/);
+  return m ? m[1] : '';
+}
+
+const CSS_TEXT = `
+[data-antibar-root]{box-sizing:border-box;font-family:var(--font-sans,Inter,system-ui,-apple-system,sans-serif)}
+#${CONV_WRAP_ID}{position:relative;display:inline-flex;align-items:center;margin-left:8px;flex:none}
+.ab-conv-pill{
+  display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;
+  border-radius:6px;
+  border:1px solid var(--border,rgba(10,10,12,.08));
+  background:var(--muted,rgba(10,10,12,.038));
+  color:var(--muted-foreground,#71717A);
+  font-size:11.5px;font-weight:500;line-height:1;
+  font-variant-numeric:tabular-nums;cursor:pointer;white-space:nowrap;
+  transition:background 140ms ease,color 140ms ease,border-color 140ms ease;
+}
+.ab-conv-pill:hover,.ab-conv-pill[aria-expanded="true"]{
+  background:var(--secondary,rgba(10,10,12,.06));
+  color:var(--foreground,#0A0A0C);
+  border-color:color-mix(in srgb,var(--foreground,#0A0A0C) 14%,transparent);
+}
+.ab-conv-dot{
+  width:5px;height:5px;border-radius:50%;
+  background:var(--primary,#2F75C3);flex:none;opacity:.85;
+}
+#${CONV_POP_ID}{
+  position:fixed;z-index:99999;width:276px;padding:12px 14px;
+  border-radius:12px;
+  background:var(--popover,var(--card,var(--background,#FFFFFF)));
+  color:var(--popover-foreground,var(--foreground,#0A0A0C));
+  border:1px solid var(--border,rgba(10,10,12,.10));
+  box-shadow:0 8px 24px rgba(10,10,12,.10),0 1px 3px rgba(10,10,12,.06);
+  display:none;flex-direction:column;gap:10px;font-size:12px;line-height:1.45;
+  font-family:var(--font-sans,Inter,system-ui,-apple-system,sans-serif);
+}
+#${CONV_POP_ID}[data-open="1"]{display:flex}
+.ab-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ab-pop-title{font-size:11.5px;font-weight:600;color:var(--foreground,#0A0A0C);display:inline-flex;align-items:center;gap:5px}
+.ab-pop-seg{
+  display:inline-flex;align-items:center;gap:2px;padding:2px;
+  border-radius:7px;background:var(--muted,rgba(10,10,12,.05));
+  border:1px solid var(--border,rgba(10,10,12,.07));
+}
+.ab-pop-seg-btn{
+  border:none;background:transparent;color:var(--muted-foreground,#71717A);
+  font-size:10.5px;font-weight:500;line-height:1;padding:4px 7px;border-radius:5px;
+  cursor:pointer;font-family:inherit;white-space:nowrap;
+  transition:background 120ms ease,color 120ms ease;
+}
+.ab-pop-seg-btn:hover{color:var(--foreground,#0A0A0C)}
+.ab-pop-seg-btn[aria-pressed="true"]{
+  background:var(--background,#FFFFFF);color:var(--foreground,#0A0A0C);font-weight:600;
+  box-shadow:0 1px 2px rgba(10,10,12,.08);
+}
+.ab-pop-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.ab-pop-metric{
+  padding:8px 10px;border-radius:8px;
+  background:var(--muted,rgba(10,10,12,.032));
+  border:1px solid var(--border,rgba(10,10,12,.06));
+  display:flex;flex-direction:column;gap:3px;min-width:0;
+}
+.ab-pop-metric[data-active="1"]{
+  border-color:color-mix(in srgb,var(--primary,#2F75C3) 34%,transparent);
+  background:color-mix(in srgb,var(--primary,#2F75C3) 5%,var(--background,#FFFFFF));
+}
+.ab-pop-mlabel{font-size:10.5px;color:var(--muted-foreground,#71717A)}
+.ab-pop-mval{font-size:14px;font-weight:700;line-height:1.2;letter-spacing:-.015em;font-variant-numeric:tabular-nums;color:var(--foreground,#0A0A0C);white-space:nowrap}
+.ab-pop-sep{border-top:1px solid var(--border,rgba(10,10,12,.08));padding-top:8px;display:flex;flex-direction:column;gap:5px}
+.ab-pop-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px}
+.ab-pop-k{color:var(--muted-foreground,#71717A)}
+.ab-pop-v{font-weight:600;font-variant-numeric:tabular-nums}
+.ab-pop-models{border-top:1px solid var(--border,rgba(10,10,12,.08));padding-top:7px;display:flex;flex-direction:column;gap:4px}
+.ab-pop-mrow{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted-foreground,#71717A)}
+.ab-pop-mname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:142px;color:var(--foreground,#0A0A0C)}
+.ab-pop-mval{font-variant-numeric:tabular-nums;white-space:nowrap}
+.ab-pop-tag{font-size:10px;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--primary,#2F75C3) 12%,transparent);color:var(--primary,#2F75C3);font-weight:600}
+.ab-pop-foot{font-size:10.5px;color:var(--muted-foreground,#71717A);line-height:1.4}
+.${TURN_CLASS}{
+  display:inline-flex;align-items:center;gap:4px;
+  white-space:nowrap;font-variant-numeric:tabular-nums;
+  color:var(--muted-foreground,#71717A)!important;
+  font-size:12.5px;font-weight:400;line-height:1;
+  flex-shrink:0;pointer-events:auto;
+}
+#${PAGE_HOST_ID}{
+  position:fixed;z-index:45;display:none;flex-direction:column;
+  background:var(--background,#FFFFFF);
+  border-left:1px solid var(--border,rgba(10,10,12,.06));
+}
+#${PAGE_HOST_ID}[data-open="1"]{display:flex}
+#${PAGE_HOST_ID} iframe{width:100%;height:100%;border:0;display:block;flex:1 1 auto;background:transparent}
+`;
+
+export function bootInjectedUi(bundleVersion: string, bundleHash: string): void {
+  if (window.__antibarVersion === bundleVersion && window.__antibarHash === bundleHash) {
+    window.__antibarRefresh?.();
+    return;
+  }
+  window.__antibarCleanup?.();
+  window.__antibarVersion = bundleVersion;
+  window.__antibarHash = bundleHash;
+
+  let disposed = false;
+  let rpcSeq = 0;
+  const pendingRpc = new Map<
+    string,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+
+  window.__antibarResolve = (id: string, data: unknown) => {
+    const entry = pendingRpc.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pendingRpc.delete(id);
+    if (data && typeof data === 'object' && '__error' in data) {
+      entry.reject(new Error(String((data as { __error: unknown }).__error)));
+    } else {
+      entry.resolve(data);
+    }
+  };
+
+  function rpc<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (!window.__antibarRpc) {
+      return Promise.reject(new Error('Antibar RPC bridge unavailable'));
+    }
+    const id = `ab_${++rpcSeq}_${Date.now()}`;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingRpc.delete(id);
+        reject(new Error(`${method} timeout`));
+      }, 15_000);
+      pendingRpc.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      window.__antibarRpc!(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  let styleEl = document.getElementById(STYLE_ID) as HTMLStyleElement | null;
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = STYLE_ID;
+    document.head.append(styleEl);
+  }
+  styleEl.textContent = CSS_TEXT;
+
+  const state = {
+    convId: activeConversationId(),
+    lastPath: location.pathname,
+    convSummary: null as ConversationUsageSummary | null,
+    convOpen: false,
+    pageOpen: false,
+    webUiUrl: '',
+    turnMap: new Map<number, TurnUsageSummary>(),
+  };
+
+  let pageHostEl = document.getElementById(PAGE_HOST_ID) as HTMLDivElement | null;
+  if (!pageHostEl) {
+    pageHostEl = document.createElement('div');
+    pageHostEl.id = PAGE_HOST_ID;
+    pageHostEl.setAttribute('data-antibar-root', 'page-host');
+    document.body.append(pageHostEl);
+  }
+
+  function layoutPageHost(): void {
+    if (!pageHostEl) return;
+    if (!state.pageOpen) {
+      pageHostEl.removeAttribute('data-open');
+      return;
+    }
+    const sidePane = document.getElementById(SIDEBAR_NAV_ID)?.closest<HTMLElement>('[class*="bg-sidebar"]');
+    const sr = sidePane?.getBoundingClientRect();
+    const sidebarRight = sr && sr.width > 80 && sr.right < window.innerWidth - 150 ? Math.round(sr.right) : 256;
+
+    // Locate the right-hand main workspace container next to the sidebar so we never cover the top title bar or sidebar
+    let paneRect: DOMRect | null = null;
+    const elAtCenter = document.elementFromPoint(sidebarRight + 80, Math.min(window.innerHeight - 40, 140)) as HTMLElement | null;
+    let cur: HTMLElement | null = elAtCenter;
+    while (cur && cur !== document.body) {
+      const r = cur.getBoundingClientRect();
+      if (r.left >= sidebarRight - 2 && r.width > 300 && r.height > 200 && r.top >= 0 && r.top <= 60) {
+        paneRect = r;
+      }
+      cur = cur.parentElement;
+    }
+
+    if (paneRect) {
+      pageHostEl.style.left = `${Math.round(paneRect.left)}px`;
+      pageHostEl.style.top = `${Math.round(paneRect.top)}px`;
+      pageHostEl.style.width = `${Math.round(paneRect.width)}px`;
+      pageHostEl.style.height = `${Math.round(paneRect.height)}px`;
+      pageHostEl.style.right = 'auto';
+      pageHostEl.style.bottom = 'auto';
+    } else {
+      const topOffset = sr && sr.top > 0 && sr.top < 60 ? Math.round(sr.top) : 30;
+      pageHostEl.style.left = `${sidebarRight}px`;
+      pageHostEl.style.top = `${topOffset}px`;
+      pageHostEl.style.right = '0px';
+      pageHostEl.style.bottom = '0px';
+      pageHostEl.style.width = 'auto';
+      pageHostEl.style.height = 'auto';
+    }
+    pageHostEl.setAttribute('data-open', '1');
+  }
+
+  async function toggleUsagePage(forceState?: boolean): Promise<void> {
+    const next = forceState !== undefined ? forceState : !state.pageOpen;
+    state.pageOpen = next;
+    renderSidebarNav();
+    if (!next) {
+      layoutPageHost();
+      return;
+    }
+    try {
+      const res = await rpc<{ url?: string }>('webUiUrl');
+      if (res?.url) state.webUiUrl = res.url;
+    } catch {
+      // Fall back to last known URL if RPC momentarily unavailable
+    }
+    if (disposed || !state.pageOpen) return;
+    if (pageHostEl && state.webUiUrl) {
+      const existingFrame = pageHostEl.querySelector('iframe');
+      if (!existingFrame || existingFrame.getAttribute('src') !== state.webUiUrl) {
+        pageHostEl.innerHTML = `<iframe title="Usage Bar" src="${esc(state.webUiUrl)}"></iframe>`;
+      }
+    }
+    layoutPageHost();
+  }
+
+  function renderSidebarNav(): void {
+    const ptRoot = document.querySelector<HTMLElement>('[data-agy-powertools-root="management"]');
+    const fallbackContainer =
+      ptRoot?.parentElement ??
+      document.querySelector<HTMLElement>('aside a[href="/settings"], aside a[href="/inbox"], aside a[href="/"]')?.parentElement;
+    if (!fallbackContainer) return;
+
+    let navWrap = document.getElementById(SIDEBAR_NAV_ID) as HTMLDivElement | null;
+    if (!navWrap) {
+      navWrap = document.createElement('div');
+      navWrap.id = SIDEBAR_NAV_ID;
+      navWrap.setAttribute('data-antibar-root', 'sidebar-nav');
+      navWrap.className = 'block w-full';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className =
+        'flex w-full items-center justify-start h-8 min-w-0 gap-1.5 px-2 py-1 rounded-lg text-secondary-foreground hover:bg-sidebar-muted transition-colors duration-150';
+      btn.style.cursor = 'pointer';
+      btn.style.background = 'transparent';
+      btn.style.border = 'none';
+      btn.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" style="flex:none" aria-hidden="true"><path d="M170-170v-300h60v300h-60Zm280 0v-620h60v620h-60Zm280 0v-440h60v440h-60Z"/></svg>
+        <span class="truncate">Usage Bar</span>
+      `;
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void toggleUsagePage();
+      });
+      navWrap.append(btn);
+    }
+
+    if (ptRoot) {
+      if (navWrap.previousElementSibling !== ptRoot) {
+        ptRoot.after(navWrap);
+      }
+    } else if (navWrap.parentElement !== fallbackContainer) {
+      fallbackContainer.append(navWrap);
+    }
+
+    const btn = navWrap.querySelector<HTMLButtonElement>('button');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(state.pageOpen));
+      if (state.pageOpen) {
+        btn.classList.add('bg-sidebar-muted', 'text-foreground');
+        btn.style.background = '';
+      } else {
+        btn.classList.remove('bg-sidebar-muted', 'text-foreground');
+        btn.style.background = 'transparent';
+      }
+    }
+  }
+
+  let convPopEl = document.getElementById(CONV_POP_ID) as HTMLDivElement | null;
+  if (!convPopEl) {
+    convPopEl = document.createElement('div');
+    convPopEl.id = CONV_POP_ID;
+    convPopEl.setAttribute('data-antibar-root', 'conv-popover');
+    convPopEl.setAttribute('role', 'dialog');
+    convPopEl.setAttribute('aria-label', '本会话额度估算');
+    document.body.append(convPopEl);
+  }
+
+  async function refreshConversationAndTurns(): Promise<void> {
+    const cid = activeConversationId();
+    if (!cid) {
+      state.convId = '';
+      state.convSummary = null;
+      state.convOpen = false;
+      state.turnMap.clear();
+      renderConvBadge();
+      return;
+    }
+    if (cid !== state.convId) {
+      state.convId = cid;
+      state.convSummary = null;
+      state.convOpen = false;
+      state.turnMap.clear();
+    }
+    try {
+      const responses = [...document.querySelectorAll('[data-testid="agent-response"]')];
+      const indices = responses.map((_, i) => i);
+      const [conv, turns] = await Promise.all([
+        rpc<ConversationUsageSummary>('conversation', { conversationId: cid }),
+        indices.length
+          ? rpc<TurnUsageSummary[]>('turns', { conversationId: cid, turnIndices: indices })
+          : Promise.resolve([]),
+      ]);
+      if (disposed || activeConversationId() !== cid) return;
+      state.convSummary = conv;
+      for (const t of turns) {
+        state.turnMap.set(t.turnIndex, t);
+      }
+      renderConvBadge();
+      renderTurns();
+    } catch {
+      // Ignore transient RPC error during navigation
+    }
+  }
+
+  function renderConvBadge(): void {
+    const existing = document.getElementById(CONV_WRAP_ID);
+    const cid = activeConversationId();
+    if (!cid) {
+      existing?.remove();
+      convPopEl?.removeAttribute('data-open');
+      return;
+    }
+    const breadcrumb = document.querySelector<HTMLElement>('nav[aria-label="Breadcrumb"]');
+    const host = breadcrumb?.parentElement;
+    if (!host) return;
+
+    let wrap = existing;
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.id = CONV_WRAP_ID;
+      wrap.setAttribute('data-antibar-root', 'conv-badge');
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = 'ab-conv-pill';
+      pill.setAttribute('aria-haspopup', 'dialog');
+      pill.setAttribute('aria-controls', CONV_POP_ID);
+      pill.innerHTML = `<span class="ab-conv-dot" aria-hidden="true"></span><span class="ab-conv-val">…</span>`;
+      pill.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.convOpen = !state.convOpen;
+        if (state.convOpen) void refreshConversationAndTurns();
+        renderConvBadge();
+      });
+      wrap.append(pill);
+      host.append(wrap);
+    } else if (wrap.parentElement !== host) {
+      host.append(wrap);
+    }
+
+    const pill = wrap.querySelector<HTMLButtonElement>('.ab-conv-pill')!;
+    const valSpan = pill.querySelector<HTMLElement>('.ab-conv-val')!;
+    const cs = state.convSummary;
+    pill.setAttribute('aria-expanded', String(state.convOpen));
+
+    if (cs) {
+      const mode: InlineDisplayMode = cs.displayMode ?? 'both';
+      const est5h = cs.estimate5h ?? cs.estimate;
+      const estWeekly = cs.estimateWeekly ?? cs.estimate;
+      valSpan.textContent = formatInlineEstimate(mode, est5h, estWeekly);
+      pill.title = `本会话估算 | 5h 窗口: ${fmtEstimate(est5h, true)} | 周额度: ${fmtEstimate(estWeekly, true)} | Token: ${fmtCompactTokens(cs.totalTokens)}`;
+    } else {
+      valSpan.textContent = '…';
+      pill.title = '正在估算本会话额度';
+    }
+
+    if (convPopEl && state.convOpen && cs) {
+      const mode: InlineDisplayMode = cs.displayMode ?? 'both';
+      const est5h = cs.estimate5h ?? cs.estimate;
+      const estWeekly = cs.estimateWeekly ?? cs.estimate;
+      const r = pill.getBoundingClientRect();
+      convPopEl.setAttribute('data-open', '1');
+      convPopEl.style.top = `${r.bottom + 6}px`;
+      convPopEl.style.left = `${Math.max(12, Math.min(window.innerWidth - 288, r.left))}px`;
+      const isIncomplete = est5h.isIncomplete || estWeekly.isIncomplete;
+      const isIndirect = est5h.isIndirect || estWeekly.isIndirect;
+      const unbenchList = Array.from(new Set([...(est5h.unbenchmarkedModels ?? []), ...(estWeekly.unbenchmarkedModels ?? [])]));
+      const modelsHtml =
+        cs.models.length > 0
+          ? `<div class="ab-pop-models">${cs.models
+              .slice(0, 4)
+              .map((m) => {
+                const usdPart =
+                  m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null
+                    ? ` / ${fmtUsd(m.apiEquivalentUsd, 'ok').replace(/^≈\s*/, '')}`
+                    : '';
+                return `<div class="ab-pop-mrow"><span class="ab-pop-mname" title="${esc(m.model)}">${esc(m.model)}</span><span class="ab-pop-mval">${esc(fmtCompactTokens(m.totalTokens))}${esc(usdPart)}</span></div>`;
+              })
+              .join('')}${cs.models.length > 4 ? `<div class="ab-pop-mrow"><span>其余 ${cs.models.length - 4} 个模型</span><span>已计入汇总</span></div>` : ''}</div>`
+          : '';
+      const unbenchNote = unbenchList.length > 0 ? ` / 未计入: ${unbenchList.join(', ')}` : '';
+      convPopEl.innerHTML = `
+        <div class="ab-pop-head">
+          <span class="ab-pop-title">本会话估算${isIncomplete ? '<span class="ab-pop-tag">部分</span>' : ''}</span>
+          <div class="ab-pop-seg" role="group" aria-label="显示窗口">
+            <button type="button" class="ab-pop-seg-btn" data-ab-mode="5h" aria-pressed="${mode === '5h'}">5h</button>
+            <button type="button" class="ab-pop-seg-btn" data-ab-mode="weekly" aria-pressed="${mode === 'weekly'}">周</button>
+            <button type="button" class="ab-pop-seg-btn" data-ab-mode="both" aria-pressed="${mode === 'both'}">双显</button>
+          </div>
+        </div>
+        <div class="ab-pop-grid">
+          <div class="ab-pop-metric" data-active="${mode === '5h' || mode === 'both' ? '1' : '0'}">
+            <span class="ab-pop-mlabel">5h 窗口</span>
+            <span class="ab-pop-mval">${esc(fmtEstimate(est5h, true))}</span>
+          </div>
+          <div class="ab-pop-metric" data-active="${mode === 'weekly' || mode === 'both' ? '1' : '0'}">
+            <span class="ab-pop-mlabel">周额度</span>
+            <span class="ab-pop-mval">${esc(fmtEstimate(estWeekly, true))}</span>
+          </div>
+        </div>
+        <div class="ab-pop-sep">
+          <div class="ab-pop-row"><span class="ab-pop-k">Token</span><span class="ab-pop-v">${esc(fmtCompactTokens(cs.totalTokens))}</span></div>
+          <div class="ab-pop-row"><span class="ab-pop-k">API 等值</span><span class="ab-pop-v">${esc(fmtUsd(cs.apiEquivalentUsd, cs.apiEquivalentStatus))}</span></div>
+          <div class="ab-pop-row"><span class="ab-pop-k">请求数</span><span class="ab-pop-v">${cs.requestCount} 次</span></div>
+        </div>
+        ${modelsHtml}
+        <div class="ab-pop-foot">${esc(planLabel(est5h.planKey))} / ${isIndirect ? 'API 间接推算' : 'ModelDial 基准'}${esc(unbenchNote)}</div>
+      `;
+    } else {
+      convPopEl?.removeAttribute('data-open');
+    }
+  }
+
+  function renderTurns(): void {
+    const responses = [...document.querySelectorAll<HTMLElement>('[data-testid="agent-response"]')];
+    responses.forEach((resp, idx) => {
+      const trigger = resp.querySelector<HTMLElement>('[data-testid="worked-for-collapsible"]');
+      if (!trigger) return;
+
+      const trigRect = trigger.getBoundingClientRect();
+      const parent = trigger.parentElement;
+      const existing = resp.querySelector<HTMLElement>(`.${TURN_CLASS}`);
+
+      // Hide if the trigger itself is hidden/zero-sized
+      if (!parent || trigRect.width === 0 || trigRect.height === 0) {
+        existing?.remove();
+        return;
+      }
+
+      const parentStyle = getComputedStyle(parent);
+      const isFlexRow = parentStyle.display.includes('flex');
+      const stepChip = parent.querySelector<HTMLElement>('[data-testid="step-plan-chip"]');
+
+      let label = existing;
+      if (!label) {
+        label = document.createElement('span');
+        label.className = TURN_CLASS;
+        label.setAttribute('data-antibar-root', 'turn-est');
+      }
+
+      // Mount cleanly without overlapping step-plan-chip or wrapping below full-width triggers:
+      if (isFlexRow) {
+        // Place after step-plan-chip (at end of the flex row) with comfortable spacing
+        label.style.marginLeft = '12px';
+        label.style.marginRight = '0';
+        const anchor = stepChip ?? trigger;
+        if (label.parentElement !== parent || label.previousElementSibling !== anchor) {
+          anchor.after(label);
+        }
+      } else {
+        // Trigger spans full width; append inside trigger right after native text/chevron so it stays inline
+        label.style.marginLeft = '8px';
+        label.style.marginRight = '0';
+        if (label.parentElement !== trigger) {
+          trigger.append(label);
+        }
+      }
+
+      const cs = getComputedStyle(trigger);
+      label.style.fontFamily = cs.fontFamily;
+
+      const t = state.turnMap.get(idx);
+      if (!t) {
+        label.textContent = '估算中';
+        return;
+      }
+      const mode: InlineDisplayMode = t.displayMode ?? state.convSummary?.displayMode ?? 'both';
+      const est5h = t.estimate5h ?? t.estimate;
+      const estWeekly = t.estimateWeekly ?? t.estimate;
+      if (t.status === 'zero') {
+        label.textContent = formatInlineEstimate(mode, est5h, estWeekly);
+        label.title = '该轮无 Token 消耗';
+        return;
+      }
+      if (est5h.status === 'unavailable' && estWeekly.status === 'unavailable') {
+        label.textContent = '估算不可用';
+        label.title = est5h.basisNote;
+        return;
+      }
+      const partial = (mode === '5h' ? est5h.isIncomplete : mode === 'weekly' ? estWeekly.isIncomplete : est5h.isIncomplete || estWeekly.isIncomplete) ? ' (部分)' : '';
+      label.textContent = `${formatInlineEstimate(mode, est5h, estWeekly)}${partial}`;
+      label.title = `5h 窗口 ${fmtEstimate(est5h, true)} | 周额度 ${fmtEstimate(estWeekly, true)} | ${fmtCompactTokens(t.totalTokens)} | ${fmtUsd(t.apiEquivalentUsd, t.apiEquivalentStatus)} (${planLabel(est5h.planKey)})`;
+    });
+  }
+
+  const onConvPopClick = (e: Event) => {
+    e.stopPropagation();
+    const target = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-ab-mode]');
+    const nextMode = target?.getAttribute('data-ab-mode') as InlineDisplayMode | null;
+    if (!nextMode || (nextMode !== '5h' && nextMode !== 'weekly' && nextMode !== 'both')) return;
+    if (state.convSummary) {
+      state.convSummary = { ...state.convSummary, displayMode: nextMode };
+    }
+    for (const [k, v] of state.turnMap.entries()) {
+      state.turnMap.set(k, { ...v, displayMode: nextMode });
+    }
+    renderConvBadge();
+    renderTurns();
+    void rpc('setPreferences', { inlineDisplayMode: nextMode }).then(() => refreshConversationAndTurns());
+  };
+
+  const onDocClick = (e: MouseEvent) => {
+    const t = e.target as Node | null;
+    if (
+      state.convOpen &&
+      convPopEl &&
+      !convPopEl.contains(t) &&
+      !document.getElementById(CONV_WRAP_ID)?.contains(t)
+    ) {
+      state.convOpen = false;
+      renderConvBadge();
+    }
+    const el = t instanceof Element ? t : null;
+    if (state.pageOpen && el) {
+      const clickedNav = el.closest('aside, nav, [class*="bg-sidebar"]');
+      const clickedOwn = el.closest(`#${SIDEBAR_NAV_ID}, #${PAGE_HOST_ID}`);
+      if (clickedNav && !clickedOwn && el.closest('a, button, [role="button"]')) {
+        void toggleUsagePage(false);
+      }
+    }
+  };
+
+  const onDocKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      if (state.convOpen) {
+        state.convOpen = false;
+        renderConvBadge();
+      }
+      if (state.pageOpen) {
+        void toggleUsagePage(false);
+      }
+    }
+  };
+
+  const onResize = () => {
+    if (state.pageOpen) layoutPageHost();
+  };
+
+  const onVisibility = () => {
+    if (document.visibilityState === 'visible') {
+      renderSidebarNav();
+      void refreshConversationAndTurns();
+    }
+  };
+
+  convPopEl.addEventListener('click', onConvPopClick);
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('keydown', onDocKeyDown);
+  window.addEventListener('resize', onResize);
+  document.addEventListener('visibilitychange', onVisibility);
+
+  let scanTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleScan = () => {
+    if (disposed) return;
+    if (scanTimer) clearTimeout(scanTimer);
+    scanTimer = setTimeout(() => {
+      if (location.pathname !== state.lastPath) {
+        state.lastPath = location.pathname;
+        if (state.pageOpen) void toggleUsagePage(false);
+      }
+      renderSidebarNav();
+      renderConvBadge();
+      if (state.pageOpen) layoutPageHost();
+      void refreshConversationAndTurns();
+    }, 350);
+  };
+
+  const observer = new MutationObserver((records) => {
+    for (const r of records) {
+      const el = r.target as HTMLElement | null;
+      if (el?.closest?.('[data-antibar-root]')) continue;
+      scheduleScan();
+      break;
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  const bgTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      void refreshConversationAndTurns();
+    }
+  }, 45_000);
+
+  window.__antibarRefresh = () => {
+    void refreshConversationAndTurns();
+    if (state.pageOpen) {
+      void toggleUsagePage(true);
+    }
+  };
+
+  window.__antibarCleanup = () => {
+    disposed = true;
+    observer.disconnect();
+    clearInterval(bgTimer);
+    if (scanTimer) clearTimeout(scanTimer);
+    convPopEl?.removeEventListener('click', onConvPopClick);
+    document.removeEventListener('click', onDocClick);
+    document.removeEventListener('keydown', onDocKeyDown);
+    window.removeEventListener('resize', onResize);
+    document.removeEventListener('visibilitychange', onVisibility);
+    document.getElementById(CONV_WRAP_ID)?.remove();
+    document.getElementById(CONV_POP_ID)?.remove();
+    document.getElementById(SIDEBAR_NAV_ID)?.remove();
+    document.getElementById(PAGE_HOST_ID)?.remove();
+    document.querySelectorAll(`.${TURN_CLASS}`).forEach((n) => n.remove());
+    document.getElementById(STYLE_ID)?.remove();
+    delete window.__antibarResolve;
+    delete window.__antibarRefresh;
+  };
+
+  renderSidebarNav();
+  renderConvBadge();
+  void refreshConversationAndTurns();
+}
