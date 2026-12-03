@@ -187,6 +187,8 @@ function aggregateRecords(records: UsageRecord[], dateKeys: string[] = []): Aggr
       cacheReadTokens: 0,
       outputTokens: 0,
       totalTokens: 0,
+      requestCount: 0,
+      pricedRequestCount: 0,
       apiEquivalentUsd: 0,
       isPartialPricing: false,
     });
@@ -256,7 +258,9 @@ function aggregateRecords(records: UsageRecord[], dateKeys: string[] = []): Aggr
         dayBucket.cacheReadTokens += rec.cacheReadTokens;
         dayBucket.outputTokens += rec.outputTokens;
         dayBucket.totalTokens += rec.totalTokens;
+        dayBucket.requestCount = (dayBucket.requestCount ?? 0) + 1;
         if (eq) {
+          dayBucket.pricedRequestCount = (dayBucket.pricedRequestCount ?? 0) + 1;
           dayBucket.apiEquivalentUsd = (dayBucket.apiEquivalentUsd ?? 0) + eq.usd;
         } else {
           dayBucket.isPartialPricing = true;
@@ -509,7 +513,7 @@ export class LocalUsageReader {
     if (!primary) return { primary: null, children };
 
     // Also include any child subagent DBs referencing this conversation's cascade_id
-    const primaryMinTs = primary.records.length > 0 ? primary.records[0].timestampMs : 0;
+    const primaryMinTs = primary.stepTimes.size > 0 ? Math.min(...primary.stepTimes.values()) : 0;
     try {
       for (const fileName of readdirSync(this.conversationsDir)) {
         if (!/^[\w-]+\.db$/.test(fileName)) continue;
@@ -859,6 +863,7 @@ export class LocalUsageReader {
       conversationId,
       status: records.length === 0 ? 'zero' : 'ok',
       unavailableReason: null,
+      totalTurns: primary.userStepIndices.length,
       requestCount: records.length,
       inputTokens: agg.inputTokens,
       cacheReadTokens: agg.cacheReadTokens,

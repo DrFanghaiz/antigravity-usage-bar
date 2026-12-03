@@ -22,6 +22,7 @@ const CONV_POP_ID = 'antibar-conv-popover';
 const SIDEBAR_NAV_ID = 'antibar-sidebar-nav';
 const PAGE_HOST_ID = 'antibar-page-host';
 const TURN_CLASS = 'ab-turn-est';
+const TURN_FOOTER_CLASS = 'ab-turn-est-footer';
 
 function esc(value: unknown): string {
   return String(value ?? '')
@@ -167,6 +168,10 @@ const CSS_TEXT = `
   color:var(--muted-foreground,#71717A)!important;
   font-size:12.5px;font-weight:400;line-height:1;
   flex-shrink:0;pointer-events:auto;
+}
+.${TURN_FOOTER_CLASS}{
+  display:flex;align-items:center;justify-content:flex-start;
+  margin-top:6px;line-height:1.2;
 }
 #${PAGE_HOST_ID}{
   position:fixed;z-index:45;display:none;flex-direction:column;
@@ -374,6 +379,35 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     document.body.append(convPopEl);
   }
 
+  function mapResponsesToTurnIndices(totalTurns?: number): Array<{ resp: HTMLElement; turnIndex: number }> {
+    const userMsgs = [...document.querySelectorAll<HTMLElement>('[data-testid="user-message"]')];
+    const responses = [...document.querySelectorAll<HTMLElement>('[data-testid="agent-response"]')];
+    if (userMsgs.length === 0) {
+      const base = totalTurns && totalTurns >= responses.length ? totalTurns - responses.length : 0;
+      return responses.map((resp, idx) => ({ resp, turnIndex: base + idx }));
+    }
+    const offset = totalTurns && totalTurns >= userMsgs.length ? totalTurns - userMsgs.length : 0;
+    return responses.map((resp, idx) => {
+      let uiMatch = -1;
+      for (let ui = userMsgs.length - 1; ui >= 0; ui--) {
+        if (userMsgs[ui].compareDocumentPosition(resp) & Node.DOCUMENT_POSITION_FOLLOWING) {
+          uiMatch = ui;
+          break;
+        }
+      }
+      if (uiMatch >= 0) {
+        return { resp, turnIndex: offset + uiMatch };
+      }
+      // Response appears before the first visible user-message (e.g. previous turn truncated at top)
+      return { resp, turnIndex: offset > 0 ? offset - 1 : idx };
+    });
+  }
+
+  function isTurnRunning(resp: HTMLElement): boolean {
+    const h6Text = resp.querySelector('h6')?.textContent?.trim() ?? '';
+    return /正在执行|Working|Generating|Thinking/i.test(h6Text);
+  }
+
   async function refreshConversationAndTurns(): Promise<void> {
     const cid = activeConversationId();
     if (!cid) {
@@ -391,16 +425,16 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       state.turnMap.clear();
     }
     try {
-      const responses = [...document.querySelectorAll('[data-testid="agent-response"]')];
-      const indices = responses.map((_, i) => i);
-      const [conv, turns] = await Promise.all([
-        rpc<ConversationUsageSummary>('conversation', { conversationId: cid }),
-        indices.length
-          ? rpc<TurnUsageSummary[]>('turns', { conversationId: cid, turnIndices: indices })
-          : Promise.resolve([]),
-      ]);
+      const conv = await rpc<ConversationUsageSummary>('conversation', { conversationId: cid });
       if (disposed || activeConversationId() !== cid) return;
       state.convSummary = conv;
+
+      const mapped = mapResponsesToTurnIndices(conv.totalTurns);
+      const indices = Array.from(new Set(mapped.map((m) => m.turnIndex).filter((n) => n >= 0)));
+      const turns = indices.length
+        ? await rpc<TurnUsageSummary[]>('turns', { conversationId: cid, turnIndices: indices })
+        : [];
+      if (disposed || activeConversationId() !== cid) return;
       for (const t of turns) {
         state.turnMap.set(t.turnIndex, t);
       }
@@ -520,57 +554,149 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
   }
 
   function renderTurns(): void {
-    const responses = [...document.querySelectorAll<HTMLElement>('[data-testid="agent-response"]')];
-    responses.forEach((resp, idx) => {
-      const trigger = resp.querySelector<HTMLElement>('[data-testid="worked-for-collapsible"]');
-      if (!trigger) return;
+    const mapped = mapResponsesToTurnIndices(state.convSummary?.totalTurns);
 
-      const trigRect = trigger.getBoundingClientRect();
-      const parent = trigger.parentElement;
-      const existing = resp.querySelector<HTMLElement>(`.${TURN_CLASS}`);
+    type TurnCandidate = {
+      resp: HTMLElement;
+      turnIndex: number;
+      trigger: HTMLElement | null;
+      parent: HTMLElement | null;
+      ptCompletion: HTMLElement | null;
+      running: boolean;
+    };
 
-      // Hide if the trigger itself is hidden/zero-sized
-      if (!parent || trigRect.width === 0 || trigRect.height === 0) {
-        existing?.remove();
-        return;
+    const byTurn = new Map<number, TurnCandidate[]>();
+    const ordered: TurnCandidate[] = mapped.map(({ resp, turnIndex }) => {
+      const visibleTriggers = [...resp.querySelectorAll<HTMLElement>('[data-testid="worked-for-collapsible"]')].filter(
+        (el) => {
+          const r = el.getBoundingClientRect();
+          return Boolean(el.parentElement && r.width > 0 && r.height > 0);
+        },
+      );
+      const trigger = visibleTriggers.length > 0 ? visibleTriggers[visibleTriggers.length - 1] : null;
+      const parent = trigger?.parentElement ?? null;
+      const ptCompletion = resp.querySelector<HTMLElement>('[data-agy-powertools-root="completion"]');
+      const ptRect = ptCompletion?.getBoundingClientRect();
+      const validPt =
+        ptCompletion && ptRect && ptRect.width > 0 && ptRect.height > 0 && ptCompletion.textContent?.trim()
+          ? ptCompletion
+          : null;
+
+      const cand: TurnCandidate = {
+        resp,
+        turnIndex,
+        trigger,
+        parent: trigger ? parent : null,
+        ptCompletion: validPt,
+        running: isTurnRunning(resp),
+      };
+      const arr = byTurn.get(turnIndex);
+      if (arr) arr.push(cand);
+      else byTurn.set(turnIndex, [cand]);
+      return cand;
+    });
+
+    // Pick exactly ONE canonical anchor per turnIndex so split-block turns never duplicate estimates
+    const canonicalRespByTurn = new Map<number, HTMLElement>();
+    for (const [ti, group] of byTurn.entries()) {
+      const withTrig = group.filter((c) => c.trigger && c.parent);
+      if (withTrig.length > 0) {
+        canonicalRespByTurn.set(ti, withTrig[withTrig.length - 1].resp);
+        continue;
+      }
+      const withPt = group.filter((c) => c.ptCompletion);
+      if (withPt.length > 0) {
+        canonicalRespByTurn.set(ti, withPt[withPt.length - 1].resp);
+        continue;
+      }
+      if (!group.some((c) => c.running)) {
+        canonicalRespByTurn.set(ti, group[group.length - 1].resp);
+      }
+    }
+
+    for (const { resp, turnIndex, trigger, parent, ptCompletion, running } of ordered) {
+      const existingFooter = resp.querySelector<HTMLElement>(`.${TURN_FOOTER_CLASS}`);
+      const allExisting = [...resp.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)];
+      const existing = allExisting[0] ?? null;
+      for (let i = 1; i < allExisting.length; i++) {
+        allExisting[i].remove();
       }
 
-      const parentStyle = getComputedStyle(parent);
-      const isFlexRow = parentStyle.display.includes('flex');
-      const stepChip = parent.querySelector<HTMLElement>('[data-testid="step-plan-chip"]');
+      if (canonicalRespByTurn.get(turnIndex) !== resp) {
+        existingFooter?.remove();
+        existing?.remove();
+        continue;
+      }
 
-      let label = existing;
-      if (!label) {
-        label = document.createElement('span');
+      const t = state.turnMap.get(turnIndex);
+      let label: HTMLElement;
+
+      if (trigger && parent) {
+        existingFooter?.remove();
+        const parentStyle = getComputedStyle(parent);
+        const isFlexRow = parentStyle.display.includes('flex');
+        const stepChip = parent.querySelector<HTMLElement>('[data-testid="step-plan-chip"]');
+
+        label = existing ?? document.createElement('span');
         label.className = TURN_CLASS;
         label.setAttribute('data-antibar-root', 'turn-est');
-      }
 
-      // Mount cleanly without overlapping step-plan-chip or wrapping below full-width triggers:
-      if (isFlexRow) {
-        // Place after step-plan-chip (at end of the flex row) with comfortable spacing
-        label.style.marginLeft = '12px';
+        if (isFlexRow) {
+          label.style.marginLeft = '12px';
+          label.style.marginRight = '0';
+          const anchor = stepChip ?? trigger;
+          if (label.parentElement !== parent || label.previousElementSibling !== anchor) {
+            anchor.after(label);
+          }
+        } else {
+          label.style.marginLeft = '8px';
+          label.style.marginRight = '0';
+          if (label.parentElement !== trigger) {
+            trigger.append(label);
+          }
+        }
+        label.style.fontFamily = getComputedStyle(trigger).fontFamily;
+      } else if (ptCompletion) {
+        existingFooter?.remove();
+        label = existing && existing.parentElement === ptCompletion ? existing : document.createElement('span');
+        label.className = TURN_CLASS;
+        label.setAttribute('data-antibar-root', 'turn-est');
+        label.style.marginLeft = '10px';
         label.style.marginRight = '0';
-        const anchor = stepChip ?? trigger;
-        if (label.parentElement !== parent || label.previousElementSibling !== anchor) {
-          anchor.after(label);
+        const ptCs = getComputedStyle(ptCompletion);
+        label.style.fontFamily = ptCs.fontFamily;
+        label.style.fontSize = ptCs.fontSize;
+        if (label.parentElement !== ptCompletion) {
+          ptCompletion.append(label);
         }
       } else {
-        // Trigger spans full width; append inside trigger right after native text/chevron so it stays inline
-        label.style.marginLeft = '8px';
+        if (running || !t || t.status === 'unavailable' || t.requestCount === 0) {
+          existingFooter?.remove();
+          existing?.remove();
+          continue;
+        }
+        let footer = existingFooter;
+        if (!footer) {
+          footer = document.createElement('div');
+          footer.className = TURN_FOOTER_CLASS;
+          footer.setAttribute('data-antibar-root', 'turn-est-footer');
+          resp.append(footer);
+        } else if (footer.parentElement !== resp || resp.lastElementChild !== footer) {
+          resp.append(footer);
+        }
+        label = existing && existing.parentElement === footer ? existing : document.createElement('span');
+        label.className = TURN_CLASS;
+        label.setAttribute('data-antibar-root', 'turn-est');
+        label.style.marginLeft = '0';
         label.style.marginRight = '0';
-        if (label.parentElement !== trigger) {
-          trigger.append(label);
+        if (label.parentElement !== footer) {
+          footer.append(label);
         }
       }
 
-      const cs = getComputedStyle(trigger);
-      label.style.fontFamily = cs.fontFamily;
-
-      const t = state.turnMap.get(idx);
       if (!t) {
         label.textContent = '估算中';
-        return;
+        continue;
       }
       const mode: InlineDisplayMode = t.displayMode ?? state.convSummary?.displayMode ?? 'both';
       const est5h = t.estimate5h ?? t.estimate;
@@ -578,17 +704,17 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       if (t.status === 'zero') {
         label.textContent = formatInlineEstimate(mode, est5h, estWeekly);
         label.title = '该轮无 Token 消耗';
-        return;
+        continue;
       }
       if (est5h.status === 'unavailable' && estWeekly.status === 'unavailable') {
         label.textContent = '估算不可用';
         label.title = est5h.basisNote;
-        return;
+        continue;
       }
       const partial = (mode === '5h' ? est5h.isIncomplete : mode === 'weekly' ? estWeekly.isIncomplete : est5h.isIncomplete || estWeekly.isIncomplete) ? ' (部分)' : '';
       label.textContent = `${formatInlineEstimate(mode, est5h, estWeekly)}${partial}`;
       label.title = `5h 窗口 ${fmtEstimate(est5h, true)} | 周额度 ${fmtEstimate(estWeekly, true)} | ${fmtCompactTokens(t.totalTokens)} | ${fmtUsd(t.apiEquivalentUsd, t.apiEquivalentStatus)} (${planLabel(est5h.planKey)})`;
-    });
+    }
   }
 
   const onConvPopClick = (e: Event) => {
@@ -710,7 +836,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     document.getElementById(CONV_POP_ID)?.remove();
     document.getElementById(SIDEBAR_NAV_ID)?.remove();
     document.getElementById(PAGE_HOST_ID)?.remove();
-    document.querySelectorAll(`.${TURN_CLASS}`).forEach((n) => n.remove());
+    document.querySelectorAll(`.${TURN_CLASS}, .${TURN_FOOTER_CLASS}`).forEach((n) => n.remove());
     document.getElementById(STYLE_ID)?.remove();
     delete window.__antibarResolve;
     delete window.__antibarRefresh;

@@ -150,6 +150,8 @@ export interface DailyUsageBucket {
   cacheReadTokens: number;
   outputTokens: number;
   totalTokens: number;
+  requestCount?: number;
+  pricedRequestCount?: number;
   apiEquivalentUsd: number | null;
   isPartialPricing: boolean;
   estimate5h?: QuotaEstimateResult;
@@ -218,6 +220,7 @@ export interface ConversationUsageSummary {
   conversationId: string;
   status: 'ok' | 'zero' | 'unavailable';
   unavailableReason: string | null;
+  totalTurns?: number;
   requestCount: number;
   inputTokens: number;
   cacheReadTokens: number;

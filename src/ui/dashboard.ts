@@ -602,6 +602,7 @@ export function createDashboardController(transport: DashboardTransport) {
     const activeOutput = selectedDay ? selectedDay.outputTokens : localUsage.outputTokens;
     const activeTotal = selectedDay ? selectedDay.totalTokens : localUsage.totalTokens;
     const activeUsd = selectedDay ? selectedDay.apiEquivalentUsd : localUsage.apiEquivalentUsd;
+    const activeRequests = selectedDay ? (selectedDay.requestCount ?? 0) : localUsage.totalRequests;
     const activeUsdStatus = selectedDay
       ? selectedDay.totalTokens === 0
         ? 'zero'
@@ -635,10 +636,12 @@ export function createDashboardController(transport: DashboardTransport) {
     const estSub2 = est.unbenchmarkedModels.length > 0 ? `未计入: ${est.unbenchmarkedModels.join(', ')}` : est.isIndirect ? '基于同池 API 等值推算' : 'ModelDial 实测基准';
 
     const avgUsdPerReq =
-      activeUsd !== null && localUsage.totalRequests > 0 && !selectedDay
-        ? activeUsd / localUsage.totalRequests
+      activeUsd !== null && activeRequests > 0
+        ? activeUsd / activeRequests
         : null;
-    const pricedReqCount = localUsage.models.reduce((sum, m) => (m.pricingStatus === 'priced' ? sum + m.requestCount : sum), 0);
+    const pricedReqCount = selectedDay
+      ? (selectedDay.pricedRequestCount ?? 0)
+      : localUsage.models.reduce((sum, m) => (m.pricingStatus === 'priced' ? sum + m.requestCount : sum), 0);
 
     const spark = localUsage.sparkline ?? [];
     const kpiGridHtml = `
@@ -668,7 +671,7 @@ export function createDashboardController(transport: DashboardTransport) {
           <div class="kpi-hero">${esc(totalTokensLabel)}</div>
           <div class="kpi-sub-stack">
             <span class="kpi-sub-line">${fmtTokens(activeInput)} 非缓存输入 / ${fmtTokens(activeOutput)} 输出</span>
-            <span class="kpi-sub-line">${cacheRate ? `缓存命中 <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache)})` : `${localUsage.totalRequests} 次请求`}</span>
+            <span class="kpi-sub-line">${cacheRate ? `缓存命中 <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache)})` : `${activeRequests} 次请求`}</span>
           </div>
           ${renderSparkline(spark, (p) => p.totalTokens, 'tok')}
         </article>
@@ -682,8 +685,8 @@ export function createDashboardController(transport: DashboardTransport) {
           </div>
           <div class="kpi-hero">${esc(fmtUsd(activeUsd, activeUsdStatus))}</div>
           <div class="kpi-sub-stack">
-            <span class="kpi-sub-line">${avgUsdPerReq !== null ? `单次均价 $${avgUsdPerReq.toFixed(3)}` : `区间请求 ${localUsage.totalRequests} 次`}</span>
-            <span class="kpi-sub-line">已定价 ${pricedReqCount} / ${localUsage.totalRequests} 次请求</span>
+            <span class="kpi-sub-line">${avgUsdPerReq !== null ? `单次均价 $${avgUsdPerReq.toFixed(3)}` : `区间请求 ${activeRequests} 次`}</span>
+            <span class="kpi-sub-line">已定价 ${pricedReqCount} / ${activeRequests} 次请求</span>
           </div>
           ${renderSparkline(spark, (p) => p.apiEquivalentUsd, 'usd')}
         </article>
