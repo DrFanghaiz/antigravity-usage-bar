@@ -4,7 +4,7 @@
 
 ## AI 一键安装
 
-把下面这段提示词直接发送给 Antigravity、Claude Code、Codex 或 Cursor，即可自动完成下载、安装与环境核对（详细步骤见 [docs/INSTALL_AGENT.md](docs/INSTALL_AGENT.md)）：
+把下面这段提示词直接发送给 Antigravity，即可自动完成下载、安装与环境核对（详细步骤见 [docs/INSTALL_AGENT.md](docs/INSTALL_AGENT.md)）：
 
 ```text
 请帮我安装 Antigravity Usage Bar：https://github.com/DrFanghaiz/antigravity-usage-bar 。先阅读 README.md 和 docs/INSTALL_AGENT.md，优先从最新 GitHub Release 下载离线 ZIP 包解压安装到 %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\（若无法下载 Release 则克隆源码并执行 npm install && npm run build && npm run install:local）。保留其他插件、账户设置和聊天记录，不要强制退出当前客户端。安装后核对 plugin.json 版本及 DevToolsActivePort 状态并告诉我结果。
