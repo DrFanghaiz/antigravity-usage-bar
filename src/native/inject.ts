@@ -316,12 +316,30 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     layoutPageHost();
   }
 
-  function renderSidebarNav(): void {
+  function findSidebarColumnAnchor(): { anchor: HTMLElement | null; container: HTMLElement | null } {
     const ptRoot = document.querySelector<HTMLElement>('[data-agy-powertools-root="management"]');
-    const fallbackContainer =
-      ptRoot?.parentElement ??
-      document.querySelector<HTMLElement>('aside a[href="/settings"], aside a[href="/inbox"], aside a[href="/"]')?.parentElement;
-    if (!fallbackContainer) return;
+    if (ptRoot) {
+      let anchor: HTMLElement = ptRoot;
+      while (anchor.parentElement) {
+        const pStyle = getComputedStyle(anchor.parentElement);
+        if (pStyle.display.includes('flex') && pStyle.flexDirection === 'row') {
+          anchor = anchor.parentElement;
+        } else {
+          break;
+        }
+      }
+      return { anchor, container: anchor.parentElement };
+    }
+    const sidebar = document.querySelector<HTMLElement>('[class*="bg-sidebar"]');
+    const col = sidebar?.querySelector<HTMLElement>('.flex.flex-col.gap-1, .flex.flex-col.gap-1\\.5') ?? null;
+    if (col) return { anchor: null, container: col };
+    const navLink = document.querySelector<HTMLElement>('aside a[href="/settings"], aside a[href="/inbox"], aside a[href="/"]');
+    return { anchor: null, container: navLink?.parentElement ?? null };
+  }
+
+  function renderSidebarNav(): void {
+    const { anchor, container } = findSidebarColumnAnchor();
+    if (!container) return;
 
     let navWrap = document.getElementById(SIDEBAR_NAV_ID) as HTMLDivElement | null;
     if (!navWrap) {
@@ -332,7 +350,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className =
-        'flex w-full items-center justify-start h-8 min-w-0 gap-1.5 px-2 py-1 rounded-lg text-secondary-foreground hover:bg-sidebar-muted transition-colors duration-150';
+        'flex w-full items-center justify-start h-8 min-w-0 gap-2 px-2.5 py-1.5 rounded-lg text-foreground hover:bg-sidebar-muted transition-colors duration-150';
       btn.style.cursor = 'pointer';
       btn.style.background = 'transparent';
       btn.style.border = 'none';
@@ -348,22 +366,22 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       navWrap.append(btn);
     }
 
-    if (ptRoot) {
-      if (navWrap.previousElementSibling !== ptRoot) {
-        ptRoot.after(navWrap);
+    if (anchor) {
+      if (navWrap.previousElementSibling !== anchor) {
+        anchor.after(navWrap);
       }
-    } else if (navWrap.parentElement !== fallbackContainer) {
-      fallbackContainer.append(navWrap);
+    } else if (navWrap.parentElement !== container) {
+      container.append(navWrap);
     }
 
     const btn = navWrap.querySelector<HTMLButtonElement>('button');
     if (btn) {
       btn.setAttribute('aria-pressed', String(state.pageOpen));
       if (state.pageOpen) {
-        btn.classList.add('bg-sidebar-muted', 'text-foreground');
+        btn.classList.add('bg-sidebar-muted');
         btn.style.background = '';
       } else {
-        btn.classList.remove('bg-sidebar-muted', 'text-foreground');
+        btn.classList.remove('bg-sidebar-muted');
         btn.style.background = 'transparent';
       }
     }
