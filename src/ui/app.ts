@@ -6,7 +6,7 @@ import {
 import type { UsageDashboardPayload } from '../shared/types.js';
 import { createDashboardController } from './dashboard.js';
 
-const app = new App({ name: 'Antigravity Usage Bar', version: '1.0.0' }, {});
+const app = new App({ name: 'Antigravity Usage Bar', version: '2.1.0' }, {});
 
 const controller = createDashboardController({
   async refresh(args) {
@@ -33,6 +33,20 @@ const controller = createDashboardController({
   async syncModelDial(args) {
     const res = await app.callServerTool({
       name: 'usage_bar_sync_modeldial',
+      arguments: args,
+    });
+    return res?.structuredContent as unknown as UsageDashboardPayload;
+  },
+  async checkUpdate(args) {
+    const res = await app.callServerTool({
+      name: 'usage_bar_check_update',
+      arguments: { ...args, force: true },
+    });
+    return res?.structuredContent as unknown as UsageDashboardPayload;
+  },
+  async applyUpdate(args) {
+    const res = await app.callServerTool({
+      name: 'usage_bar_apply_update',
       arguments: args,
     });
     return res?.structuredContent as unknown as UsageDashboardPayload;

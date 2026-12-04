@@ -99,6 +99,22 @@ export class UsageBarService {
     return this.core.syncModelDial(force);
   }
 
+  async checkUpdate(force = true) {
+    if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
+      const bridged = await this.bridgeRequest('/update/check', 'POST', { force });
+      if (bridged) return bridged;
+    }
+    return this.core.checkUpdate(force);
+  }
+
+  async applyUpdate() {
+    if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
+      const bridged = await this.bridgeRequest('/update/apply', 'POST', {});
+      if (bridged) return bridged;
+    }
+    return this.core.applyUpdate();
+  }
+
   async buildDashboard(options: {
     preset?: RangePreset;
     startMs?: number;
@@ -311,6 +327,62 @@ export async function startServer(): Promise<void> {
     },
     async (args) => {
       await service.syncModelDial(true);
+      const payload = await service.buildDashboard({
+        preset: args?.preset ?? 'today',
+        startMs: args?.startMs,
+        endMs: args?.endMs,
+        refreshQuota: false,
+      });
+      return {
+        content: [{ type: 'text', text: formatTextSummary(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'usage_bar_check_update',
+    {
+      title: 'Check Plugin Update',
+      description: '检查 GitHub Release 是否有新版 Antigravity Usage Bar',
+      inputSchema: {
+        preset: z.enum(['10m', 'today', 'week', '30d', 'custom']).optional(),
+        startMs: z.number().optional(),
+        endMs: z.number().optional(),
+      },
+      _meta: { ui: { resourceUri: APP_URI, visibility: ['app'] } },
+    },
+    async (args) => {
+      await service.checkUpdate(true);
+      const payload = await service.buildDashboard({
+        preset: args?.preset ?? 'today',
+        startMs: args?.startMs,
+        endMs: args?.endMs,
+        refreshQuota: false,
+      });
+      return {
+        content: [{ type: 'text', text: formatTextSummary(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'usage_bar_apply_update',
+    {
+      title: 'Update Plugin',
+      description: '从 GitHub Release 下载并一键更新 Antigravity Usage Bar',
+      inputSchema: {
+        preset: z.enum(['10m', 'today', 'week', '30d', 'custom']).optional(),
+        startMs: z.number().optional(),
+        endMs: z.number().optional(),
+      },
+      _meta: { ui: { resourceUri: APP_URI, visibility: ['app'] } },
+    },
+    async (args) => {
+      await service.applyUpdate();
       const payload = await service.buildDashboard({
         preset: args?.preset ?? 'today',
         startMs: args?.startMs,

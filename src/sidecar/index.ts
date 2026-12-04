@@ -180,6 +180,29 @@ async function startSidecar(): Promise<void> {
       res.end(JSON.stringify(md));
       return true;
     }
+    if (req.method === 'POST' && path === '/update/check') {
+      const upd = await core.checkUpdate(true);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(upd));
+      return true;
+    }
+    if (req.method === 'POST' && path === '/update/apply') {
+      const candidateRoot = join(__dirname, '..', '..');
+      const installDir = existsSync(join(candidateRoot, 'plugin.json')) ? candidateRoot : undefined;
+      const upd = await core.applyUpdate(installDir);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(upd));
+      if (upd.status === 'updated') {
+        setTimeout(() => {
+          clearInterval(sampleTimer);
+          cdpHost.stop();
+          bridgeServer.close();
+          webServer?.close();
+          process.exit(0);
+        }, 500);
+      }
+      return true;
+    }
     if (req.method === 'GET' && path === '/conversation') {
       const cid = url.searchParams.get('conversationId') || '';
       const conv = core.getConversationSummary(cid);

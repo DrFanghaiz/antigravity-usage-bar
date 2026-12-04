@@ -258,6 +258,18 @@ export interface UserPreferences {
   inlineDisplayMode: InlineDisplayMode;
 }
 
+export interface UpdateStateSnapshot {
+  status: 'idle' | 'up_to_date' | 'update_available' | 'updated' | 'error';
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  assetName: string | null;
+  assetUrl: string | null;
+  checkedAtIso: string | null;
+  message: string | null;
+}
+
 export interface UsageDashboardPayload {
   pluginVersion: string;
   generatedAtMs: number;
@@ -277,5 +289,6 @@ export interface UsageDashboardPayload {
     observedPp: number;
     segmentCount: number;
   };
+  update?: UpdateStateSnapshot;
   cdpAttached?: boolean;
 }

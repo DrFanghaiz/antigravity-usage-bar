@@ -71,6 +71,19 @@ const controller = createDashboardController({
     await postApi('/api/modeldial/sync', {});
     return fetchDashboard({ preset: args.preset, startMs: args.startMs, endMs: args.endMs, refresh: '0' });
   },
+  async checkUpdate(args) {
+    await postApi('/api/update/check', { force: true });
+    return fetchDashboard({ preset: args.preset, startMs: args.startMs, endMs: args.endMs, refresh: '0' });
+  },
+  async applyUpdate(args) {
+    await postApi('/api/update/apply', {});
+    try {
+      return await fetchDashboard({ preset: args.preset, startMs: args.startMs, endMs: args.endMs, refresh: '0' });
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      return fetchDashboard({ preset: args.preset, startMs: args.startMs, endMs: args.endMs, refresh: '0' });
+    }
+  },
 });
 
 syncSidecarTheme();

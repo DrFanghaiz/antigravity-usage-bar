@@ -29,6 +29,8 @@ export interface DashboardTransport {
     endMs?: number;
   }): Promise<UsageDashboardPayload>;
   syncModelDial(args: { preset: RangePreset; startMs?: number; endMs?: number }): Promise<UsageDashboardPayload>;
+  checkUpdate(args: { preset: RangePreset; startMs?: number; endMs?: number }): Promise<UsageDashboardPayload>;
+  applyUpdate(args: { preset: RangePreset; startMs?: number; endMs?: number }): Promise<UsageDashboardPayload>;
 }
 
 interface UiState {
@@ -946,6 +948,18 @@ export function createDashboardController(transport: DashboardTransport) {
           <div class="card-sub">${esc(calStatusText)}</div>
           <div class="card-sub">本地仅读取对话数值计数与时间，不保存聊天正文、提示词或凭证。</div>
         </section>
+        <section class="section-card" aria-label="插件版本与更新">
+          <div class="card-head">
+            <h2 class="card-title">插件版本与更新</h2>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <button type="button" class="btn" data-action="check-update" ${state.loading ? 'disabled' : ''}>检查更新</button>
+              ${payload.update?.hasUpdate && payload.update.latestVersion ? `<button type="button" class="btn btn-primary" data-action="apply-update" ${state.loading ? 'disabled' : ''}>一键更新到 v${esc(payload.update.latestVersion)}</button>` : ''}
+              <a class="btn btn-ghost" href="${esc(payload.update?.releaseUrl ?? 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases')}" target="_blank" rel="noreferrer">Release 页面</a>
+            </div>
+          </div>
+          <div class="card-sub">当前版本：v${esc(payload.pluginVersion)}${payload.update?.latestVersion ? ` / GitHub 最新：v${esc(payload.update.latestVersion)}` : ''}${payload.update?.checkedAtIso ? ` / 检测时间：${esc(payload.update.checkedAtIso)}` : ''}</div>
+          ${payload.update?.message ? `<div class="card-sub">${esc(payload.update.message)}</div>` : ''}
+        </section>
       `;
     }
 
@@ -956,6 +970,7 @@ export function createDashboardController(transport: DashboardTransport) {
             <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 -960 960 960" fill="currentColor"><path d="M170-170v-300h60v300h-60Zm280 0v-620h60v620h-60Zm280 0v-440h60v440h-60Z"/></svg>
           </span>
           <h1 class="pt-brand-title">Usage Bar</h1>
+          ${payload.update?.hasUpdate && payload.update.latestVersion ? `<button type="button" class="badge-soft badge-warn" style="cursor:pointer;border:none" data-action="tab" data-tab="settings" title="前往设置页更新">新版 v${esc(payload.update.latestVersion)}</button>` : ''}
         </div>
         <div class="pt-header-right">
           <nav class="nav-pills" role="tablist" aria-label="页面导航">${tabsHtml}</nav>
@@ -1038,6 +1053,10 @@ export function createDashboardController(transport: DashboardTransport) {
         void applyCustomRange();
       } else if (action === 'sync-modeldial') {
         void runRequest(() => transport.syncModelDial(rangeArgs()));
+      } else if (action === 'check-update') {
+        void runRequest(() => transport.checkUpdate(rangeArgs()));
+      } else if (action === 'apply-update') {
+        void runRequest(() => transport.applyUpdate(rangeArgs()));
       }
     });
 

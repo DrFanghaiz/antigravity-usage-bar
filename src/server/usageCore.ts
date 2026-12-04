@@ -16,8 +16,9 @@ import { detectPlanFromTier, ModelDialStore } from './modelDial.js';
 import { fetchLiveQuota } from './quotaClient.js';
 import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
+import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.0.0';
+export const PLUGIN_VERSION = '2.1.0';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
 
 export class UsageCore {
@@ -26,6 +27,7 @@ export class UsageCore {
   private readonly localUsage: LocalUsageReader;
   private readonly modelDial: ModelDialStore;
   private readonly calibration: CalibrationEngine;
+  private readonly updater: UpdateManager;
   private readonly prefsPath: string;
   private prefsByAccount = new Map<string, UserPreferences>();
   private lastFetchAtMs = 0;
@@ -39,6 +41,7 @@ export class UsageCore {
     this.localUsage = new LocalUsageReader(appDataDir);
     this.modelDial = new ModelDialStore(dataDir);
     this.calibration = new CalibrationEngine();
+    this.updater = new UpdateManager(dataDir, PLUGIN_VERSION);
     this.prefsPath = join(dataDir, 'preferences.json');
     this.loadPreferences();
   }
@@ -169,6 +172,14 @@ export class UsageCore {
     return this.modelDial.syncIfNeeded(force);
   }
 
+  async checkUpdate(force = false) {
+    return this.updater.checkIfNeeded(force);
+  }
+
+  async applyUpdate(installDir?: string) {
+    return this.updater.applyUpdate(installDir);
+  }
+
   async buildDashboard(options: {
     preset?: RangePreset;
     startMs?: number;
@@ -184,8 +195,9 @@ export class UsageCore {
         ? await this.getQuota(Boolean(options.refreshQuota))
         : this.lastQuotaSnapshot;
 
-    // Non-blocking background sync of ModelDial (24h cadence)
+    // Non-blocking background sync of ModelDial (24h cadence) & update check (12h cadence)
     void this.modelDial.syncIfNeeded(false);
+    void this.updater.checkIfNeeded(false);
     const modelDial = this.modelDial.snapshot();
 
     const { accountHash, preferences, detectedPlanKey, effectivePlanKey, effectiveWindow } =
@@ -230,6 +242,7 @@ export class UsageCore {
         observedPp: cal.observedPp,
         segmentCount: cal.segmentCount,
       },
+      update: this.updater.snapshot(),
       cdpAttached: this.cdpStatusProvider ? this.cdpStatusProvider() : undefined,
     };
   }

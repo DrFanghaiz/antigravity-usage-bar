@@ -37,4 +37,4 @@ npm run package
 npm run install:local
 ```
 
-离线发布包位于 `dist/antigravity-usage-bar-v2.0.0.zip`，解压至 `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\` 即可在 **Customizations → Plugins** 管理，点击 **Usage Bar** 展开详情页；卸载可执行 `npm run uninstall:local`。
+离线发布包位于 `dist/antigravity-usage-bar-v2.1.0.zip`（或最新 Release），解压至 `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\` 即可在 **Customizations → Plugins** 管理，点击 **Usage Bar** 展开详情页；卸载可执行 `npm run uninstall:local`。
