@@ -113,11 +113,11 @@ test('estimateQuotaUsage computes direct dual-scale, indirect Google pool, and m
   assert.equal(direct.minPercent, 10);
   assert.equal(direct.maxPercent, 10);
 
-  // 2) Indirect Gemini 4 Carbon on Pro 5h (no direct Carbon Pro row on ModelDial, uses Google pool API USD)
+  // 2) Indirect Gemini 3.1 Pro on Pro 5h (no direct row on ModelDial, uses standard Google pool API USD ~$30)
   const indirect = estimateQuotaUsage(
     [
       {
-        model: 'Gemini 4 Carbon (High)',
+        model: 'Gemini 3.1 Pro (High)',
         requestCount: 1,
         inputTokens: 500_000,
         cacheReadTokens: 0,
@@ -138,6 +138,32 @@ test('estimateQuotaUsage computes direct dual-scale, indirect Google pool, and m
   assert.equal(indirect.status, 'ok');
   assert.equal(indirect.isIndirect, true);
   assert.ok((indirect.minPercent ?? 0) >= 9.9 && (indirect.maxPercent ?? 0) <= 10.1);
+
+  // 2b) Gemini 4 Carbon on Pro 5h derives 3x heavy-tier rate from Ultra ratio (~$10/5h => $3 ~ 25-30%)
+  const heavyCarbon = estimateQuotaUsage(
+    [
+      {
+        model: 'Gemini 4 Carbon (Medium)',
+        requestCount: 1,
+        inputTokens: 500_000,
+        cacheReadTokens: 0,
+        outputTokens: 50_000,
+        thinkingTokens: 0,
+        totalTokens: 550_000,
+        cacheHitPercent: 0,
+        apiEquivalentUsd: 3.0,
+        pricingStatus: 'priced',
+        pricingSource: 'test',
+      },
+    ],
+    FALLBACK_MODELDIAL_ENTRIES,
+    'pro',
+    '5h',
+    true,
+  );
+  assert.equal(heavyCarbon.status, 'ok');
+  assert.equal(heavyCarbon.isIndirect, true);
+  assert.ok((heavyCarbon.maxPercent ?? 0) >= 29 && (heavyCarbon.maxPercent ?? 0) <= 31);
 
   // 3) Mixed with unbenchmarked Claude Opus 5.5 => partial + isIncomplete
   const mixed = estimateQuotaUsage(

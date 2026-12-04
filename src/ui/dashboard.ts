@@ -832,6 +832,12 @@ export function createDashboardController(transport: DashboardTransport) {
           </table>`
         : '<div class="empty-note">当前套餐暂无 ModelDial 对照基准</div>';
 
+    const cal = payload.calibration;
+    const calStatusText =
+      cal && cal.segmentCount >= 2 && cal.observedPp >= 30
+        ? `实测自校准：5h 系数 ×${cal.factor5h.toFixed(3)}（基于本账号 ${cal.segmentCount} 段共 ${cal.observedPp} pp 干净采样）`
+        : '实测自校准：采样积累中（达 2 段且 ≥30 pp 干净采样后自动开启）';
+
     const cdpStatusText =
       payload.cdpAttached === undefined
         ? ''
@@ -937,6 +943,7 @@ export function createDashboardController(transport: DashboardTransport) {
             </label>
           </div>
           <div class="card-sub">ModelDial 状态：${esc(payload.modelDial.status === 'live' ? '已同步' : payload.modelDial.status === 'snapshot' ? '内置快照' : payload.modelDial.status)} / ${esc(payload.modelDial.lastSuccessAtIso ?? '—')}${esc(cdpStatusText)}</div>
+          <div class="card-sub">${esc(calStatusText)}</div>
           <div class="card-sub">本地仅读取对话数值计数与时间，不保存聊天正文、提示词或凭证。</div>
         </section>
       `;

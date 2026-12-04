@@ -158,4 +158,19 @@ test('computeGroupDelta splits across reset boundaries, flags partial gaps, and 
   );
   assert.equal(idleDelta.segments.length, 1);
   assert.equal(idleDelta.deltaPp, 0);
+
+  // Minor server jitter (+1.2%) + Sidecar restart (sessionSeq change) with unchanged resetTime stays in 1 segment
+  const jitterDelta = computeGroupDelta(
+    'pool:gemini:test',
+    'Gemini 4',
+    [
+      { tsMs: startMs + 60_000, groupKey: 'pool:gemini:test', groupLabel: 'Gemini 4', remainingPercent: 80, resetTimeMs: reset1, sessionSeq: 1 },
+      { tsMs: startMs + 5 * 60_000, groupKey: 'pool:gemini:test', groupLabel: 'Gemini 4', remainingPercent: 81.2, resetTimeMs: reset1, sessionSeq: 2 },
+      { tsMs: startMs + 10 * 60_000, groupKey: 'pool:gemini:test', groupLabel: 'Gemini 4', remainingPercent: 60, resetTimeMs: reset1, sessionSeq: 2 },
+    ],
+    startMs,
+    endMs,
+  );
+  assert.equal(jitterDelta.segments.length, 1);
+  assert.equal(jitterDelta.deltaPp, 20);
 });

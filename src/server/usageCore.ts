@@ -10,6 +10,7 @@ import type {
   UsageDashboardPayload,
   UserPreferences,
 } from '../shared/types.js';
+import { CalibrationEngine } from './calibration.js';
 import { LocalUsageReader } from './localUsage.js';
 import { detectPlanFromTier, ModelDialStore } from './modelDial.js';
 import { fetchLiveQuota } from './quotaClient.js';
@@ -24,6 +25,7 @@ export class UsageCore {
   private readonly history: QuotaHistoryStore;
   private readonly localUsage: LocalUsageReader;
   private readonly modelDial: ModelDialStore;
+  private readonly calibration: CalibrationEngine;
   private readonly prefsPath: string;
   private prefsByAccount = new Map<string, UserPreferences>();
   private lastFetchAtMs = 0;
@@ -36,6 +38,7 @@ export class UsageCore {
     this.history = new QuotaHistoryStore(dataDir);
     this.localUsage = new LocalUsageReader(appDataDir);
     this.modelDial = new ModelDialStore(dataDir);
+    this.calibration = new CalibrationEngine();
     this.prefsPath = join(dataDir, 'preferences.json');
     this.loadPreferences();
   }
@@ -188,6 +191,15 @@ export class UsageCore {
     const { accountHash, preferences, detectedPlanKey, effectivePlanKey, effectiveWindow } =
       this.resolveEffectivePlanAndWindow();
 
+    const cal = this.calibration.computeForAccount(
+      accountHash,
+      effectivePlanKey,
+      this.history,
+      this.localUsage,
+      modelDial.entries,
+      nowMs,
+    );
+
     const quotaDeltas =
       accountHash && accountHash !== 'default'
         ? this.history.computeRangeDeltas(accountHash, quota.groups, range.startMs, range.endMs)
@@ -200,6 +212,7 @@ export class UsageCore {
       modelDial.entries,
       effectivePlanKey,
       effectiveWindow,
+      cal.factor5h,
     );
 
     return {
@@ -212,25 +225,45 @@ export class UsageCore {
       quotaDeltas,
       localUsage,
       modelDial,
+      calibration: {
+        factor5h: cal.factor5h,
+        observedPp: cal.observedPp,
+        segmentCount: cal.segmentCount,
+      },
       cdpAttached: this.cdpStatusProvider ? this.cdpStatusProvider() : undefined,
     };
   }
 
   getConversationSummary(conversationId: string): ConversationUsageSummary {
     const modelDial = this.modelDial.snapshot();
-    const { effectivePlanKey, effectiveWindow, effectiveInlineMode } = this.resolveEffectivePlanAndWindow();
+    const { accountHash, effectivePlanKey, effectiveWindow, effectiveInlineMode } = this.resolveEffectivePlanAndWindow();
+    const cal = this.calibration.computeForAccount(
+      accountHash,
+      effectivePlanKey,
+      this.history,
+      this.localUsage,
+      modelDial.entries,
+    );
     return this.localUsage.summarizeConversation(
       conversationId,
       modelDial.entries,
       effectivePlanKey,
       effectiveWindow,
       effectiveInlineMode,
+      cal.factor5h,
     );
   }
 
   getTurnSummaries(conversationId: string, turnIndices: number[]): TurnUsageSummary[] {
     const modelDial = this.modelDial.snapshot();
-    const { effectivePlanKey, effectiveWindow, effectiveInlineMode } = this.resolveEffectivePlanAndWindow();
+    const { accountHash, effectivePlanKey, effectiveWindow, effectiveInlineMode } = this.resolveEffectivePlanAndWindow();
+    const cal = this.calibration.computeForAccount(
+      accountHash,
+      effectivePlanKey,
+      this.history,
+      this.localUsage,
+      modelDial.entries,
+    );
     return this.localUsage.summarizeTurns(
       conversationId,
       turnIndices,
@@ -238,6 +271,7 @@ export class UsageCore {
       effectivePlanKey,
       effectiveWindow,
       effectiveInlineMode,
+      cal.factor5h,
     );
   }
 }

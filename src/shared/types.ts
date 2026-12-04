@@ -272,5 +272,10 @@ export interface UsageDashboardPayload {
   quotaDeltas: GroupRangeDelta[];
   localUsage: RangeUsageSummary;
   modelDial: ModelDialCatalogSnapshot;
+  calibration?: {
+    factor5h: number;
+    observedPp: number;
+    segmentCount: number;
+  };
   cdpAttached?: boolean;
 }

@@ -487,9 +487,39 @@ function entryForWindow(
 }
 
 /**
+ * Derives empirical cross-tier ratios (e.g. Carbon/Argon 3x heavy pool vs Neon) from catalog entries.
+ */
+function resolveTierRatios(catalogEntries: ModelDialBenchmarkEntry[]): {
+  heavyApiRatio: number;
+  heavyTokenRatio: number;
+} {
+  const apiRatios: number[] = [];
+  const tokRatios: number[] = [];
+  for (const plan of ['ultra5x', 'ultra20x', 'pro'] as AntigravityPlanKey[]) {
+    const neon = catalogEntries.find((e) => e.planKey === plan && e.modelKey === 'gemini-4-neon');
+    if (!neon) continue;
+    for (const heavyKey of ['gemini-4-carbon', 'gemini-4-argon']) {
+      const heavy = catalogEntries.find((e) => e.planKey === plan && e.modelKey === heavyKey);
+      if (!heavy) continue;
+      if (neon.fiveHourApiUsd && heavy.fiveHourApiUsd) {
+        apiRatios.push(heavy.fiveHourApiUsd / neon.fiveHourApiUsd);
+      }
+      if (neon.fiveHourTokens && heavy.fiveHourTokens) {
+        tokRatios.push(heavy.fiveHourTokens / neon.fiveHourTokens);
+      }
+    }
+  }
+  const heavyApiRatio =
+    apiRatios.length > 0 ? apiRatios.reduce((a, b) => a + b, 0) / apiRatios.length : 1 / 3;
+  const heavyTokenRatio =
+    tokRatios.length > 0 ? tokRatios.reduce((a, b) => a + b, 0) / tokRatios.length : 0.5;
+  return { heavyApiRatio, heavyTokenRatio };
+}
+
+/**
  * Estimates quota percentage consumed against ModelDial Antigravity benchmarks.
- * Uses dual-scale (Token & API equivalent) for direct benchmarks and API-equivalent
- * indirect scaling for Google-pool models lacking direct ModelDial rows.
+ * Uses dual-constraint (API compute cost + token bandwidth floor), 3x heavy-tier scaling
+ * for Gemini 4 Carbon / Argon, and optional per-account empirical calibration.
  */
 export function estimateQuotaUsage(
   models: ModelUsageSummary[],
@@ -497,8 +527,14 @@ export function estimateQuotaUsage(
   planKey: AntigravityPlanKey,
   windowKind: QuotaWindowKind,
   hasRecords: boolean,
+  calibrationFactor = 1,
 ): QuotaEstimateResult {
+  const safeCal =
+    windowKind === '5h' && Number.isFinite(calibrationFactor) && calibrationFactor >= 0.5 && calibrationFactor <= 2.0
+      ? calibrationFactor
+      : 1;
   const windowLabel = windowKind === '5h' ? '5小时窗口' : '周参考窗口';
+  const calNote = Math.abs(safeCal - 1) >= 0.02 ? ` / 实测校准 ×${safeCal.toFixed(2)}` : '';
   const planEntries = catalogEntries.filter((e) => e.planKey === planKey);
   const entryMap = new Map<string, ModelDialBenchmarkEntry>(planEntries.map((e) => [e.modelKey, e]));
 
@@ -519,17 +555,25 @@ export function estimateQuotaUsage(
   }
 
   // Reference pool API USD range from established models in the same plan/window (e.g. Neon & Flash)
+  const establishedPoolEntries = planEntries.filter(
+    (e) => e.modelKey === 'gemini-4-neon' || e.modelKey === 'gemini-3-8-flash',
+  );
   const poolApiRefs = planEntries
     .map((e) => entryForWindow(e, windowKind).apiUsd)
     .filter((v): v is number => v !== null && v > 0);
-  // Exclude Argon's older Oct 31 low outlier if Neon/Flash pool refs >= 2 exist
-  const establishedPoolRefs = planEntries
-    .filter((e) => e.modelKey === 'gemini-4-neon' || e.modelKey === 'gemini-3-8-flash')
+  const establishedPoolRefs = establishedPoolEntries
     .map((e) => entryForWindow(e, windowKind).apiUsd)
     .filter((v): v is number => v !== null && v > 0);
   const activePoolRefs = establishedPoolRefs.length > 0 ? establishedPoolRefs : poolApiRefs;
   const minPoolApiRef = activePoolRefs.length > 0 ? Math.min(...activePoolRefs) : null;
   const maxPoolApiRef = activePoolRefs.length > 0 ? Math.max(...activePoolRefs) : null;
+  const avgPoolApiRef =
+    activePoolRefs.length > 0
+      ? activePoolRefs.reduce((a, b) => a + b, 0) / activePoolRefs.length
+      : null;
+  const neonEntry = entryMap.get('gemini-4-neon');
+  const neonWin = neonEntry ? entryForWindow(neonEntry, windowKind) : { tokens: null, apiUsd: null };
+  const { heavyApiRatio, heavyTokenRatio } = resolveTierRatios(catalogEntries);
 
   let totalMin = 0;
   let totalMax = 0;
@@ -546,20 +590,50 @@ export function estimateQuotaUsage(
     const directEntry = entryMap.get(key);
     const direct = directEntry ? entryForWindow(directEntry, windowKind) : { tokens: null, apiUsd: null };
     const isGooglePool = key.startsWith('gemini-');
+    const isHeavy3x = key.startsWith('gemini-4-carbon') || key.startsWith('gemini-4-argon');
+    const isHydrogen = key.startsWith('gemini-4-hydrogen');
 
-    const modelCandidates: number[] = [];
+    // Resolve effective token cap and API USD cap
+    let tokCap: number | null = direct.tokens && direct.tokens > 0 ? direct.tokens : null;
+    let usdCap: number | null = direct.apiUsd && direct.apiUsd > 0 ? direct.apiUsd : null;
 
-    if (direct.tokens && direct.tokens > 0) {
-      const pct = (m.totalTokens / direct.tokens) * 100;
-      modelCandidates.push(pct);
-      tokenPctSum += pct;
+    // Older Oct 31 Argon Pro zero-cache probe (2.99M tokens / $15 weekly) is far below Carbon/Argon 0.5x Neon token band
+    if (isHeavy3x && planKey === 'pro' && directEntry?.id?.includes('20261031')) {
+      tokCap = null;
+      usdCap = null;
+    }
+
+    if (isHeavy3x) {
+      if (!tokCap && neonWin.tokens) {
+        tokCap = neonWin.tokens * heavyTokenRatio;
+        isIndirect = true;
+      }
+      if (!usdCap && (neonWin.apiUsd || avgPoolApiRef)) {
+        usdCap = (neonWin.apiUsd ?? avgPoolApiRef!) * heavyApiRatio;
+        isIndirect = true;
+      }
+    } else if (isHydrogen) {
+      if (!usdCap && (neonWin.apiUsd || avgPoolApiRef)) {
+        // Hydrogen is priced at half Neon per token; empirically tracks ~0.87x of Neon's API USD budget
+        usdCap = (neonWin.apiUsd ?? avgPoolApiRef!) * 0.87;
+        isIndirect = true;
+      }
+    }
+
+    let pTok: number | null = null;
+    let pUsd: number | null = null;
+    let loOnly: number | null = null;
+    let hiOnly: number | null = null;
+
+    if (tokCap && tokCap > 0) {
+      pTok = (m.totalTokens / tokCap) * 100 * safeCal;
+      tokenPctSum += pTok;
       hasAnyDirectToken = true;
     }
 
-    if (direct.apiUsd && direct.apiUsd > 0 && m.apiEquivalentUsd !== null) {
-      const pct = (m.apiEquivalentUsd / direct.apiUsd) * 100;
-      modelCandidates.push(pct);
-      apiPctSum += pct;
+    if (usdCap && usdCap > 0 && m.apiEquivalentUsd !== null) {
+      pUsd = (m.apiEquivalentUsd / usdCap) * 100 * safeCal;
+      apiPctSum += pUsd;
       hasAnyDirectApi = true;
     } else if (
       isGooglePool &&
@@ -567,19 +641,29 @@ export function estimateQuotaUsage(
       minPoolApiRef !== null &&
       maxPoolApiRef !== null
     ) {
-      // Indirect API-equivalent projection against established pool models
-      const lo = (m.apiEquivalentUsd / maxPoolApiRef) * 100;
-      const hi = (m.apiEquivalentUsd / minPoolApiRef) * 100;
-      modelCandidates.push(lo, hi);
-      apiPctSum += (lo + hi) / 2;
+      loOnly = (m.apiEquivalentUsd / maxPoolApiRef) * 100 * safeCal;
+      hiOnly = (m.apiEquivalentUsd / minPoolApiRef) * 100 * safeCal;
+      apiPctSum += (loOnly + hiOnly) / 2;
       isIndirect = true;
     }
 
-    if (modelCandidates.length === 0) {
-      unbenchmarked.push(m.model);
+    if (pTok !== null && pUsd !== null) {
+      // Dominant compute/bandwidth ceiling: cost governs normal/low cache, token floor guards 95%+ cache
+      const dominant = Math.max(pTok, pUsd);
+      const secondary = Math.min(pTok, pUsd);
+      totalMin += 0.85 * dominant + 0.15 * secondary;
+      totalMax += dominant;
+    } else if (loOnly !== null && hiOnly !== null) {
+      totalMin += loOnly;
+      totalMax += hiOnly;
+    } else if (pTok !== null) {
+      totalMin += pTok;
+      totalMax += pTok;
+    } else if (pUsd !== null) {
+      totalMin += pUsd;
+      totalMax += pUsd;
     } else {
-      totalMin += Math.min(...modelCandidates);
-      totalMax += Math.max(...modelCandidates);
+      unbenchmarked.push(m.model);
     }
   }
 
@@ -614,6 +698,6 @@ export function estimateQuotaUsage(
     unbenchmarkedModels: unbenchmarked,
     planKey,
     windowKind,
-    basisNote: `ModelDial ${planEntries[0]?.planLabel ?? planKey} / ${windowLabel}`,
+    basisNote: `ModelDial ${planEntries[0]?.planLabel ?? planKey} / ${windowLabel}${calNote}`,
   };
 }

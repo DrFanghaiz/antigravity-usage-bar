@@ -291,7 +291,8 @@ export function computeGroupDelta(
     partialReasons.push('结束边界存在采样缺口');
   }
 
-  // Split into segments across reset boundary, session restart, or unexpected upward jump.
+  // Split into segments across true reset boundaries or large unexpected jumps (>5%).
+  // Service restarts with identical resetTimeMs and minor server jitter (+0.5..2%) stay in the same cycle.
   const rawRuns: QuotaSample[][] = [[samples[0]]];
   let hasResetBoundary = false;
   let hasSessionGap = false;
@@ -306,16 +307,16 @@ export function computeGroupDelta(
       prev.resetTimeMs !== null &&
       curr.resetTimeMs !== null &&
       Math.abs(curr.resetTimeMs - prev.resetTimeMs) > 60_000;
-    const upwardJump = curr.remainingPercent > prev.remainingPercent + 0.5;
+    const upwardJump = curr.remainingPercent > prev.remainingPercent + 5.0;
     const sessionChanged = curr.sessionSeq !== prev.sessionSeq;
     const timeGap = curr.tsMs - prev.tsMs > MAX_GAP_MS;
 
-    if (resetChanged || upwardJump || sessionChanged) {
+    if (resetChanged || upwardJump) {
       if (resetChanged) hasResetBoundary = true;
       if (upwardJump && !resetChanged) hasAmbiguousJump = true;
-      if (sessionChanged) hasSessionGap = true;
       rawRuns.push([curr]);
     } else {
+      if (sessionChanged) hasSessionGap = true;
       if (timeGap) {
         partialReasons.push('周期内存在采样间隔缺口');
       }

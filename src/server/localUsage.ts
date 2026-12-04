@@ -550,6 +550,8 @@ export class LocalUsageReader {
     benchmarkEntries: ModelDialBenchmarkEntry[] = [],
     planKey: AntigravityPlanKey = 'pro',
     windowKind: QuotaWindowKind = '5h',
+    calibration5hFactor = 1,
+    skipExtras = false,
   ): RangeUsageSummary {
     const pricingSource = `${GOOGLE_AI_STUDIO_PRICING_SOURCE} (核对 ${PRICING_VERIFIED_AT})`;
     const DatabaseSync = getDatabaseSync();
@@ -607,7 +609,7 @@ export class LocalUsageReader {
     gridStartDate.setHours(0, 0, 0, 0);
     gridStartDate.setDate(gridStartDate.getDate() - diffToMon - 31 * 7);
     const heatmapStartMs = gridStartDate.getTime();
-    const scanCutoffMs = Math.min(startMs, heatmapStartMs) - 60_000;
+    const scanCutoffMs = (skipExtras ? startMs : Math.min(startMs, heatmapStartMs)) - 60_000;
 
     const dedup = new Map<string, UsageRecord>();
     const heatmapDedup = new Map<string, UsageRecord>();
@@ -633,10 +635,16 @@ export class LocalUsageReader {
         missingTimestampRecords += res.missingTimestampCount;
         for (const rec of res.records) {
           if (rec.timestampMs > startMs && rec.timestampMs <= endMs) {
-            if (!dedup.has(rec.id)) dedup.set(rec.id, rec);
+            const existing = dedup.get(rec.id);
+            if (!existing || rec.totalTokens > existing.totalTokens) {
+              dedup.set(rec.id, rec);
+            }
           }
-          if (rec.timestampMs >= heatmapStartMs && rec.timestampMs <= nowRefMs) {
-            if (!heatmapDedup.has(rec.id)) heatmapDedup.set(rec.id, rec);
+          if (!skipExtras && rec.timestampMs >= heatmapStartMs && rec.timestampMs <= nowRefMs) {
+            const existingHm = heatmapDedup.get(rec.id);
+            if (!existingHm || rec.totalTokens > existingHm.totalTokens) {
+              heatmapDedup.set(rec.id, rec);
+            }
           }
         }
       } catch {
@@ -659,9 +667,42 @@ export class LocalUsageReader {
     const records = Array.from(dedup.values());
     const dateKeys = listLocalDatesInRange(startMs, endMs);
     const agg = aggregateRecords(records, dateKeys);
-    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0);
-    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0);
+    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor);
+    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, 1);
     const estimate = windowKind === 'weekly' ? estimateWeekly : estimate5h;
+
+    if (skipExtras) {
+      return {
+        preset,
+        startMs,
+        endMs,
+        status: records.length === 0 ? 'zero' : 'ok',
+        unavailableReason: null,
+        source: LOCAL_USAGE_SOURCE,
+        totalRequests: records.length,
+        inputTokens: agg.inputTokens,
+        cacheReadTokens: agg.cacheReadTokens,
+        outputTokens: agg.outputTokens,
+        thinkingTokens: agg.thinkingTokens,
+        totalTokens: agg.totalTokens,
+        cacheHitPercent: agg.cacheHitPercent,
+        apiEquivalentUsd: agg.apiEquivalentUsd,
+        apiEquivalentStatus: agg.apiEquivalentStatus,
+        apiPricingSource: pricingSource,
+        unpricedModels: agg.unpricedModels,
+        estimate,
+        estimate5h,
+        estimateWeekly,
+        models: agg.models,
+        dailyBuckets: agg.dailyBuckets,
+        sparkline: [],
+        heatmapBuckets: [],
+        topConversations: [],
+        scannedFiles,
+        unreadableFiles,
+        missingTimestampRecords,
+      };
+    }
 
     if (dateKeys.length > 1 && agg.dailyBuckets.length > 0) {
       const recordsByDay = new Map<string, UsageRecord[]>();
@@ -674,8 +715,8 @@ export class LocalUsageReader {
       for (const bucket of agg.dailyBuckets) {
         const dayRecs = recordsByDay.get(bucket.dateKey) ?? [];
         const dayModels = dayRecs.length > 0 ? aggregateRecords(dayRecs).models : [];
-        bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0);
-        bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0);
+        bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0, calibration5hFactor);
+        bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0, 1);
       }
     }
 
@@ -695,7 +736,14 @@ export class LocalUsageReader {
         return { startMs: bStart, endMs: bEnd, requestCount: 0, totalTokens: 0, apiEquivalentUsd: 0, estPercent: 0 };
       }
       const bAgg = aggregateRecords(recs);
-      const bEst = estimateQuotaUsage(bAgg.models, benchmarkEntries, planKey, windowKind, true);
+      const bEst = estimateQuotaUsage(
+        bAgg.models,
+        benchmarkEntries,
+        planKey,
+        windowKind,
+        true,
+        windowKind === '5h' ? calibration5hFactor : 1,
+      );
       const midPct =
         bEst.minPercent !== null && bEst.maxPercent !== null
           ? Number(((bEst.minPercent + bEst.maxPercent) / 2).toFixed(2))
@@ -752,8 +800,8 @@ export class LocalUsageReader {
           totalTokens: convAgg.totalTokens,
           apiEquivalentUsd: convAgg.apiEquivalentUsd,
           apiEquivalentStatus: convAgg.apiEquivalentStatus,
-          estimate5h: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, '5h', entry.recs.length > 0),
-          estimateWeekly: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, 'weekly', entry.recs.length > 0),
+          estimate5h: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, '5h', entry.recs.length > 0, calibration5hFactor),
+          estimateWeekly: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, 'weekly', entry.recs.length > 0, 1),
           lastActivityMs: entry.lastActivityMs,
         };
       })
@@ -798,6 +846,7 @@ export class LocalUsageReader {
     planKey: AntigravityPlanKey = 'pro',
     windowKind: QuotaWindowKind = '5h',
     displayMode: InlineDisplayMode = 'both',
+    calibration5hFactor = 1,
   ): ConversationUsageSummary {
     const DatabaseSync = getDatabaseSync();
     if (!DatabaseSync || !VALID_CONV_ID_RE.test(conversationId)) {
@@ -856,8 +905,8 @@ export class LocalUsageReader {
 
     const records = Array.from(dedup.values());
     const agg = aggregateRecords(records);
-    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0);
-    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0);
+    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor);
+    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, 1);
 
     return {
       conversationId,
@@ -887,6 +936,7 @@ export class LocalUsageReader {
     planKey: AntigravityPlanKey = 'pro',
     windowKind: QuotaWindowKind = '5h',
     displayMode: InlineDisplayMode = 'both',
+    calibration5hFactor = 1,
   ): TurnUsageSummary[] {
     const DatabaseSync = getDatabaseSync();
     if (!DatabaseSync || !VALID_CONV_ID_RE.test(conversationId)) {
@@ -994,8 +1044,8 @@ export class LocalUsageReader {
       }
       const records = Array.from(recMap.values());
       const agg = aggregateRecords(records);
-      const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0);
-      const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0);
+      const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor);
+      const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, 1);
       return {
         turnIndex,
         status: records.length === 0 ? 'zero' : 'complete',
