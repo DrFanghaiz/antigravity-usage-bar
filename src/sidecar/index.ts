@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AntigravityPlanKey, InlineDisplayMode, QuotaWindowKind, RangePreset } from '../shared/types.js';
+import type { AntigravityPlanKey, InlineDisplayMode, QuotaWindowKind, RangePreset, UiLocale } from '../shared/types.js';
 import { PLUGIN_VERSION, UsageCore } from '../server/usageCore.js';
 import { startCdpHost } from './cdpHost.js';
 
@@ -167,10 +167,37 @@ async function startSidecar(): Promise<void> {
           body.inlineDisplayMode === '5h' || body.inlineDisplayMode === 'weekly' || body.inlineDisplayMode === 'both'
             ? (body.inlineDisplayMode as InlineDisplayMode)
             : undefined,
+        lowQuotaThreshold:
+          typeof body.lowQuotaThreshold === 'number' &&
+          (body.lowQuotaThreshold === 0 ||
+            body.lowQuotaThreshold === 10 ||
+            body.lowQuotaThreshold === 20 ||
+            body.lowQuotaThreshold === 30)
+            ? body.lowQuotaThreshold
+            : undefined,
+        locale:
+          body.locale === 'zh' || body.locale === 'en' || body.locale === 'auto'
+            ? (body.locale as UiLocale)
+            : undefined,
       });
       cdpHost.notifyRefresh();
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(prefs));
+      return true;
+    }
+    if (req.method === 'POST' && path === '/calibration/reset') {
+      const prefs = core.resetCalibration();
+      cdpHost.notifyRefresh();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(prefs));
+      return true;
+    }
+    if (req.method === 'POST' && path === '/navigate') {
+      const body = await readJsonBody(req);
+      const cid = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
+      const ok = cdpHost.navigateConversation(cid);
+      res.writeHead(ok ? 200 : 400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok }));
       return true;
     }
     if (req.method === 'POST' && path === '/modeldial/sync') {

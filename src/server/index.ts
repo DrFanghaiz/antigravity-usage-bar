@@ -15,6 +15,7 @@ import type {
   InlineDisplayMode,
   QuotaWindowKind,
   RangePreset,
+  UiLocale,
   UsageDashboardPayload,
 } from '../shared/types.js';
 import { PLUGIN_VERSION, UsageCore } from './usageCore.js';
@@ -83,12 +84,22 @@ export class UsageBarService {
     planKey?: AntigravityPlanKey | null;
     windowKind?: QuotaWindowKind;
     inlineDisplayMode?: InlineDisplayMode;
+    lowQuotaThreshold?: number;
+    locale?: UiLocale;
   }) {
     if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
       const bridged = await this.bridgeRequest('/preferences', 'POST', patch);
       if (bridged) return bridged;
     }
     return this.core.setPreferences(patch);
+  }
+
+  async resetCalibration() {
+    if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
+      const bridged = await this.bridgeRequest('/calibration/reset', 'POST', {});
+      if (bridged) return bridged;
+    }
+    return this.core.resetCalibration();
   }
 
   async syncModelDial(force = true) {
@@ -287,6 +298,8 @@ export async function startServer(): Promise<void> {
         planKey: z.enum(['pro', 'ultra5x', 'ultra20x']).nullable().optional(),
         windowKind: z.enum(['5h', 'weekly']).optional(),
         inlineDisplayMode: z.enum(['5h', 'weekly', 'both']).optional(),
+        lowQuotaThreshold: z.number().int().min(0).max(50).optional(),
+        locale: z.enum(['auto', 'zh', 'en']).optional(),
         preset: z.enum(['10m', 'today', 'week', '30d', 'custom']).optional(),
         startMs: z.number().optional(),
         endMs: z.number().optional(),
@@ -298,6 +311,8 @@ export async function startServer(): Promise<void> {
         planKey: args?.planKey,
         windowKind: args?.windowKind,
         inlineDisplayMode: args?.inlineDisplayMode,
+        lowQuotaThreshold: args?.lowQuotaThreshold,
+        locale: args?.locale,
       });
       const payload = await service.buildDashboard({
         preset: args?.preset ?? 'today',
@@ -383,6 +398,34 @@ export async function startServer(): Promise<void> {
     },
     async (args) => {
       await service.applyUpdate();
+      const payload = await service.buildDashboard({
+        preset: args?.preset ?? 'today',
+        startMs: args?.startMs,
+        endMs: args?.endMs,
+        refreshQuota: false,
+      });
+      return {
+        content: [{ type: 'text', text: formatTextSummary(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'usage_bar_reset_calibration',
+    {
+      title: 'Reset Calibration',
+      description: '重置账号历史自校准样本起算时间并重算比例系数',
+      inputSchema: {
+        preset: z.enum(['10m', 'today', 'week', '30d', 'custom']).optional(),
+        startMs: z.number().optional(),
+        endMs: z.number().optional(),
+      },
+      _meta: { ui: { resourceUri: APP_URI, visibility: ['app'] } },
+    },
+    async (args) => {
+      await service.resetCalibration();
       const payload = await service.buildDashboard({
         preset: args?.preset ?? 'today',
         startMs: args?.startMs,

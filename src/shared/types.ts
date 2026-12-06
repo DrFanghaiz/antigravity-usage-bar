@@ -2,6 +2,7 @@ export type RangePreset = '10m' | 'today' | 'week' | '30d' | 'custom';
 export type AntigravityPlanKey = 'pro' | 'ultra5x' | 'ultra20x';
 export type QuotaWindowKind = '5h' | 'weekly';
 export type InlineDisplayMode = '5h' | 'weekly' | 'both';
+export type UiLocale = 'auto' | 'zh' | 'en';
 
 export interface QuotaModelItem {
   label: string;
@@ -176,6 +177,7 @@ export interface HeatmapBucket {
 
 export interface ConversationRankItem {
   conversationId: string;
+  title?: string;
   requestCount: number;
   totalTokens: number;
   apiEquivalentUsd: number | null;
@@ -245,6 +247,10 @@ export interface TurnUsageSummary {
   cacheReadTokens: number;
   outputTokens: number;
   totalTokens: number;
+  cacheHitPercent?: number | null;
+  subagentTokens?: number;
+  subagentRequests?: number;
+  models?: ModelUsageSummary[];
   apiEquivalentUsd: number | null;
   apiEquivalentStatus: 'ok' | 'partial' | 'zero' | 'unavailable';
   displayMode: InlineDisplayMode;
@@ -257,6 +263,55 @@ export interface UserPreferences {
   planKey: AntigravityPlanKey | null;
   windowKind: QuotaWindowKind;
   inlineDisplayMode: InlineDisplayMode;
+  lowQuotaThreshold?: number;
+  locale?: UiLocale;
+  calibrationResetAtMs?: number;
+}
+
+export interface QuotaBurnEstimate {
+  groupKey: string;
+  burnRatePpPerHour: number | null;
+  etaMinutes: number | null;
+  isLow: boolean;
+}
+
+export interface QuotaTimelinePoint {
+  tsMs: number;
+  remainingPercent: number;
+  isReset?: boolean;
+}
+
+export interface QuotaTimelineSeries {
+  groupKey: string;
+  groupLabel: string;
+  points: QuotaTimelinePoint[];
+}
+
+export interface CalibrationSampleRecord {
+  groupKey: string;
+  groupLabel: string;
+  windowKind: QuotaWindowKind;
+  startMs: number;
+  endMs: number;
+  observedPp: number;
+  predictedPp: number;
+  ratio: number;
+}
+
+export interface SidebarQuotaSummary {
+  status: QuotaReadStatus;
+  minRemainingPercent: number | null;
+  lowQuotaThreshold: number;
+  isLow: boolean;
+  locale: UiLocale;
+  groups: Array<{
+    key: string;
+    label: string;
+    remainingPercent: number | null;
+    resetTimeMs: number | null;
+    etaMinutes: number | null;
+    isLow: boolean;
+  }>;
 }
 
 export interface UpdateStateSnapshot {
@@ -283,12 +338,20 @@ export interface UsageDashboardPayload {
   detectedPlanKey: AntigravityPlanKey;
   quota: QuotaSnapshot;
   quotaDeltas: GroupRangeDelta[];
+  quotaBurns?: Record<string, QuotaBurnEstimate>;
+  quotaTimeline?: QuotaTimelineSeries[];
   localUsage: RangeUsageSummary;
   modelDial: ModelDialCatalogSnapshot;
   calibration?: {
     factor5h: number;
     observedPp: number;
     segmentCount: number;
+    factorWeekly?: number;
+    observedWeeklyPp?: number;
+    weeklySegmentCount?: number;
+    byPool?: Record<string, { factor5h: number; factorWeekly: number; observedPp: number; segmentCount: number }>;
+    records?: CalibrationSampleRecord[];
+    resetAtMs?: number;
   };
   update?: UpdateStateSnapshot;
   cdpAttached?: boolean;

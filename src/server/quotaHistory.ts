@@ -3,9 +3,12 @@ import { join } from 'node:path';
 import type {
   CycleSegment,
   GroupRangeDelta,
+  QuotaBurnEstimate,
   QuotaGroup,
   QuotaSample,
   QuotaSnapshot,
+  QuotaTimelinePoint,
+  QuotaTimelineSeries,
 } from '../shared/types.js';
 import { LS_SOURCE_LABEL, QUOTA_FALLBACK_GUIDANCE } from './quotaClient.js';
 
@@ -255,6 +258,129 @@ export class QuotaHistoryStore {
       out.push(computeGroupDelta(groupKey, entry.label, entry.list, startMs, endMs, corruptLines));
     }
     return out;
+  }
+
+  buildTimeline(
+    accountHash: string,
+    groups: QuotaGroup[],
+    startMs: number,
+    endMs: number,
+    maxPointsPerGroup = 100,
+  ): QuotaTimelineSeries[] {
+    if (!accountHash) return [];
+    const { samples } = this.loadSamples(accountHash, startMs, endMs);
+    const byGroup = new Map<string, { label: string; list: QuotaSample[] }>();
+    for (const g of groups) {
+      byGroup.set(g.key, { label: g.label, list: [] });
+    }
+    for (const s of samples) {
+      const entry = byGroup.get(s.groupKey);
+      if (entry) {
+        entry.list.push(s);
+        if (s.groupLabel) entry.label = s.groupLabel;
+      } else {
+        byGroup.set(s.groupKey, { label: s.groupLabel, list: [s] });
+      }
+    }
+
+    const series: QuotaTimelineSeries[] = [];
+    for (const [groupKey, entry] of byGroup.entries()) {
+      if (entry.list.length === 0) continue;
+      const rawPoints: QuotaTimelinePoint[] = entry.list.map((s, idx) => {
+        const prev = idx > 0 ? entry.list[idx - 1] : null;
+        const isReset = Boolean(prev && s.remainingPercent - prev.remainingPercent >= 15);
+        return {
+          tsMs: s.tsMs,
+          remainingPercent: round1(s.remainingPercent),
+          isReset: isReset || undefined,
+        };
+      });
+
+      let points: QuotaTimelinePoint[];
+      if (rawPoints.length <= maxPointsPerGroup) {
+        points = rawPoints;
+      } else {
+        points = [];
+        const step = (rawPoints.length - 1) / (maxPointsPerGroup - 1);
+        const keep = new Set<number>([0, rawPoints.length - 1]);
+        for (let i = 0; i < rawPoints.length; i++) {
+          if (rawPoints[i].isReset) {
+            keep.add(i);
+            if (i > 0) keep.add(i - 1);
+          }
+        }
+        for (let k = 0; k < maxPointsPerGroup; k++) {
+          keep.add(Math.round(k * step));
+        }
+        for (let i = 0; i < rawPoints.length; i++) {
+          if (keep.has(i)) points.push(rawPoints[i]);
+        }
+      }
+
+      series.push({
+        groupKey,
+        groupLabel: entry.label,
+        points,
+      });
+    }
+    return series;
+  }
+
+  computeBurnEstimates(
+    accountHash: string,
+    groups: QuotaGroup[],
+    nowMs: number,
+    lowQuotaThreshold = 20,
+  ): Record<string, QuotaBurnEstimate> {
+    const result: Record<string, QuotaBurnEstimate> = {};
+    const lookbackStart = nowMs - 2 * 3_600_000;
+    const { samples } = accountHash ? this.loadSamples(accountHash, lookbackStart, nowMs) : { samples: [] };
+    const byGroup = new Map<string, QuotaSample[]>();
+    for (const s of samples) {
+      const list = byGroup.get(s.groupKey);
+      if (list) list.push(s);
+      else byGroup.set(s.groupKey, [s]);
+    }
+
+    for (const g of groups) {
+      const rem = g.remainingPercent;
+      const isLow = lowQuotaThreshold > 0 && rem !== null && rem <= lowQuotaThreshold;
+      let burnRatePpPerHour: number | null = null;
+      let etaMinutes: number | null = null;
+
+      const list = byGroup.get(g.key);
+      if (list && list.length >= 2 && rem !== null && rem > 0) {
+        const delta = computeGroupDelta(g.key, g.label, list, lookbackStart, nowMs);
+        for (let i = delta.segments.length - 1; i >= 0; i--) {
+          const seg = delta.segments[i];
+          const elapsedMs = seg.endMs - seg.startMs;
+          if (seg.sampleCount >= 2 && elapsedMs >= 5 * 60_000 && seg.deltaPp >= 2 && nowMs - seg.endMs <= 60 * 60_000) {
+            const rate = seg.deltaPp / (elapsedMs / 3_600_000);
+            if (rate > 0.5 && Number.isFinite(rate)) {
+              burnRatePpPerHour = Number(rate.toFixed(1));
+              const rawEtaMin = Math.round((rem / rate) * 60);
+              const resetMins =
+                g.resetTimeMs !== null && g.resetTimeMs > nowMs
+                  ? Math.round((g.resetTimeMs - nowMs) / 60_000)
+                  : null;
+              if (rawEtaMin >= 1 && (resetMins === null || rawEtaMin < resetMins)) {
+                etaMinutes = rawEtaMin;
+              }
+            }
+            break;
+          }
+        }
+      }
+
+      result[g.key] = {
+        groupKey: g.key,
+        burnRatePpPerHour,
+        etaMinutes,
+        isLow,
+      };
+    }
+
+    return result;
   }
 }
 

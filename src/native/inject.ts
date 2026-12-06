@@ -2,14 +2,17 @@ import type {
   ConversationUsageSummary,
   InlineDisplayMode,
   QuotaEstimateResult,
+  SidebarQuotaSummary,
   TurnUsageSummary,
 } from '../shared/types.js';
+import { resolveLocale, t, type ResolvedLocale } from '../shared/i18n.js';
 
 declare global {
   interface Window {
     __antibarRpc?: (payload: string) => void;
     __antibarResolve?: (id: string, data: unknown) => void;
     __antibarRefresh?: () => void;
+    __antibarNavigate?: (conversationId: string) => void;
     __antibarCleanup?: () => void;
     __antibarVersion?: string;
     __antibarHash?: string;
@@ -19,6 +22,7 @@ declare global {
 const STYLE_ID = 'antibar-native-style';
 const CONV_WRAP_ID = 'antibar-conv-badge-wrap';
 const CONV_POP_ID = 'antibar-conv-popover';
+const TURN_POP_ID = 'antibar-turn-popover';
 const SIDEBAR_NAV_ID = 'antibar-sidebar-nav';
 const PAGE_HOST_ID = 'antibar-page-host';
 const TURN_CLASS = 'ab-turn-est';
@@ -33,24 +37,30 @@ function esc(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function fmtCompactTokens(n: number): string {
-  if (!Number.isFinite(n)) return '不可用';
+function fmtCompactTokens(n: number, loc: ResolvedLocale = 'zh'): string {
+  if (!Number.isFinite(n)) return loc === 'zh' ? '不可用' : 'N/A';
   if (n === 0) return '0';
+  if (loc === 'en') {
+    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+    return n.toLocaleString('en-US');
+  }
   if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
   if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
   return n.toLocaleString('en-US');
 }
 
-function fmtUsd(usd: number | null, status: string): string {
+function fmtUsd(usd: number | null, status: string, loc: ResolvedLocale = 'zh'): string {
   if (status === 'zero') return '$0.00';
-  if (usd === null || status === 'unavailable') return '不可用';
+  if (usd === null || status === 'unavailable') return loc === 'zh' ? '不可用' : 'N/A';
   const str = usd < 0.01 && usd > 0 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
-  return status === 'partial' ? `≈ ${str} (部分)` : `≈ ${str}`;
+  return status === 'partial' ? `≈ ${str} (${t(loc, 'partialTag')})` : `≈ ${str}`;
 }
 
-function fmtEstimate(est: QuotaEstimateResult | null | undefined, compact = false): string {
+function fmtEstimate(est: QuotaEstimateResult | null | undefined, compact = false, loc: ResolvedLocale = 'zh'): string {
   if (!est || est.status === 'unavailable' || est.minPercent === null || est.maxPercent === null) {
-    return '不可用';
+    return loc === 'zh' ? '不可用' : 'N/A';
   }
   if (est.status === 'zero') return '0%';
   const fmtNum = (v: number) => (v < 0.01 && v > 0 ? '<0.01' : v.toFixed(2));
@@ -68,19 +78,33 @@ function planLabel(planKey: string): string {
   return 'AI Pro';
 }
 
+function fmtEtaMinutes(minutes: number | null, loc: ResolvedLocale): string {
+  if (minutes === null || !Number.isFinite(minutes) || minutes <= 0) return '';
+  if (minutes >= 60) {
+    const h = Math.floor(minutes / 60);
+    const m = Math.round(minutes % 60);
+    if (loc === 'zh') return m > 0 ? `${h}小时${m}分` : `${h}小时`;
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  return loc === 'zh' ? `${Math.max(1, Math.round(minutes))}分钟` : `${Math.max(1, Math.round(minutes))}m`;
+}
+
 function formatInlineEstimate(
   mode: InlineDisplayMode,
   est5h: QuotaEstimateResult,
   estWeekly: QuotaEstimateResult,
+  loc: ResolvedLocale = 'zh',
 ): string {
+  const wkLabel = loc === 'zh' ? '周' : 'Wk';
+  const naLabel = loc === 'zh' ? '不可用' : 'N/A';
   const fmtOne = (label: string, est: QuotaEstimateResult): string => {
     if (est.status === 'zero') return `${label} 0%`;
-    if (est.status === 'unavailable') return `${label} 不可用`;
-    return `${label} ${fmtEstimate(est, true)}`;
+    if (est.status === 'unavailable') return `${label} ${naLabel}`;
+    return `${label} ${fmtEstimate(est, true, loc)}`;
   };
   if (mode === '5h') return fmtOne('5h', est5h);
-  if (mode === 'weekly') return fmtOne('周', estWeekly);
-  return `${fmtOne('5h', est5h)} / ${fmtOne('周', estWeekly)}`;
+  if (mode === 'weekly') return fmtOne(wkLabel, estWeekly);
+  return `${fmtOne('5h', est5h)} / ${fmtOne(wkLabel, estWeekly)}`;
 }
 
 function activeConversationId(): string {
@@ -110,7 +134,39 @@ const CSS_TEXT = `
   width:5px;height:5px;border-radius:50%;
   background:var(--primary,#2F75C3);flex:none;opacity:.85;
 }
-#${CONV_POP_ID}{
+.ab-conv-pill.is-low{
+  border-color:rgba(217,119,6,.36);
+  color:#B45309;
+}
+.ab-conv-pill.is-low .ab-conv-dot{background:#D97706}
+.ab-conv-pill.is-critical{
+  border-color:rgba(220,38,38,.44);
+  color:#B91C1C;
+}
+.ab-conv-pill.is-critical .ab-conv-dot{background:#DC2626}
+.ab-side-quota{
+  margin-left:auto;display:inline-flex;align-items:center;gap:4px;
+  font-size:11px;font-weight:600;line-height:1;
+  font-variant-numeric:tabular-nums;
+  color:var(--muted-foreground,#71717A);
+  padding:2px 6px;border-radius:999px;
+  background:var(--muted,rgba(10,10,12,.05));
+  flex:none;
+}
+.ab-side-quota[hidden]{display:none}
+.ab-side-dot{
+  width:6px;height:6px;border-radius:50%;
+  background:#16A34A;flex:none;
+}
+.ab-side-quota.is-low{
+  color:#B45309;background:rgba(217,119,6,.12);
+}
+.ab-side-quota.is-low .ab-side-dot{background:#D97706}
+.ab-side-quota.is-critical{
+  color:#B91C1C;background:rgba(220,38,38,.12);
+}
+.ab-side-quota.is-critical .ab-side-dot{background:#DC2626}
+#${CONV_POP_ID},#${TURN_POP_ID}{
   position:fixed;z-index:99999;width:276px;padding:12px 14px;
   border-radius:12px;
   background:var(--popover,var(--card,var(--background,#FFFFFF)));
@@ -120,7 +176,7 @@ const CSS_TEXT = `
   display:none;flex-direction:column;gap:10px;font-size:12px;line-height:1.45;
   font-family:var(--font-sans,Inter,system-ui,-apple-system,sans-serif);
 }
-#${CONV_POP_ID}[data-open="1"]{display:flex}
+#${CONV_POP_ID}[data-open="1"],#${TURN_POP_ID}[data-open="1"]{display:flex}
 .ab-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .ab-pop-title{font-size:11.5px;font-weight:600;color:var(--foreground,#0A0A0C);display:inline-flex;align-items:center;gap:5px}
 .ab-pop-seg{
@@ -169,8 +225,17 @@ const CSS_TEXT = `
   font-size:12px;font-weight:400;line-height:16px;
   flex-shrink:0;pointer-events:auto;
 }
+.ab-turn-btn{
+  border:none;background:transparent;
+  font-family:inherit;border-radius:5px;padding:2px 6px;cursor:pointer;
+  transition:background 120ms ease,color 120ms ease;
+}
+.ab-turn-btn:hover,.ab-turn-btn[aria-expanded="true"]{
+  background:var(--secondary,rgba(10,10,12,.06));
+  color:var(--foreground,#0A0A0C)!important;
+}
 .${TURN_CLASS}-toolbar{
-  padding:0 4px;margin-left:2px;user-select:none;
+  padding:2px 6px;margin-left:2px;user-select:none;
 }
 .${TURN_FOOTER_CLASS}{
   display:flex;align-items:center;justify-content:flex-start;
@@ -252,11 +317,14 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     convId: activeConversationId(),
     lastPath: location.pathname,
     convSummary: null as ConversationUsageSummary | null,
+    sidebarStatus: null as SidebarQuotaSummary | null,
     convOpen: false,
+    turnPopIdx: null as number | null,
     pageOpen: false,
     webUiUrl: '',
     turnMap: new Map<number, TurnUsageSummary>(),
   };
+  const loc = (): ResolvedLocale => resolveLocale(state.sidebarStatus?.locale);
 
   let pageHostEl = document.getElementById(PAGE_HOST_ID) as HTMLDivElement | null;
   if (!pageHostEl) {
@@ -372,6 +440,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       btn.innerHTML = `
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" style="flex:none" aria-hidden="true"><path d="M170-170v-300h60v300h-60Zm280 0v-620h60v620h-60Zm280 0v-440h60v440h-60Z"/></svg>
         <span class="truncate">Usage Bar</span>
+        <span class="ab-side-quota" hidden></span>
       `;
       btn.addEventListener('click', (e) => {
         e.preventDefault();
@@ -399,6 +468,32 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         btn.classList.remove('bg-sidebar-muted');
         btn.style.background = 'transparent';
       }
+      let quotaSpan = btn.querySelector<HTMLElement>('.ab-side-quota');
+      if (!quotaSpan) {
+        quotaSpan = document.createElement('span');
+        quotaSpan.className = 'ab-side-quota';
+        quotaSpan.hidden = true;
+        btn.append(quotaSpan);
+      }
+      const ss = state.sidebarStatus;
+      const l = loc();
+      if (ss && ss.status === 'ok' && ss.minRemainingPercent !== null) {
+        const minPct = Math.max(0, Math.min(100, Math.round(ss.minRemainingPercent)));
+        const isCritical = ss.isLow && minPct <= Math.max(5, Math.floor(ss.lowQuotaThreshold / 2));
+        quotaSpan.hidden = false;
+        quotaSpan.className = `ab-side-quota${ss.isLow ? (isCritical ? ' is-critical' : ' is-low') : ''}`;
+        quotaSpan.innerHTML = `<span class="ab-side-dot" aria-hidden="true"></span><span>${minPct}%</span>`;
+        const poolLines = ss.groups.map((g) => {
+          const rem = g.remainingPercent === null ? '--' : `${Math.round(g.remainingPercent)}%`;
+          const eta = fmtEtaMinutes(g.etaMinutes, l);
+          return eta ? `${g.label}: ${rem} (${t(l, 'etaPrefix')} ${eta} ${t(l, 'etaSuffix')})` : `${g.label}: ${rem}`;
+        });
+        const alertNote = ss.isLow ? ` | ${t(l, 'lowQuotaAlert')}` : '';
+        btn.title = `Usage Bar${alertNote}\n${poolLines.join('\n')}`;
+      } else {
+        quotaSpan.hidden = true;
+        btn.title = 'Usage Bar';
+      }
     }
   }
 
@@ -408,8 +503,18 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     convPopEl.id = CONV_POP_ID;
     convPopEl.setAttribute('data-antibar-root', 'conv-popover');
     convPopEl.setAttribute('role', 'dialog');
-    convPopEl.setAttribute('aria-label', '本会话额度估算');
+    convPopEl.setAttribute('aria-label', t(loc(), 'convEstTitle'));
     document.body.append(convPopEl);
+  }
+
+  let turnPopEl = document.getElementById(TURN_POP_ID) as HTMLDivElement | null;
+  if (!turnPopEl) {
+    turnPopEl = document.createElement('div');
+    turnPopEl.id = TURN_POP_ID;
+    turnPopEl.setAttribute('data-antibar-root', 'turn-popover');
+    turnPopEl.setAttribute('role', 'dialog');
+    turnPopEl.setAttribute('aria-label', t(loc(), 'turnEstTitle'));
+    document.body.append(turnPopEl);
   }
 
   function resolveTurnFromStepIndex(stepIndex: number, starts?: number[]): number {
@@ -513,21 +618,42 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     return r.width > 0 && r.height > 0 ? row : null;
   }
 
+  async function refreshSidebarStatus(): Promise<void> {
+    try {
+      const s = await rpc<SidebarQuotaSummary>('sidebarStatus');
+      if (disposed || !s) return;
+      state.sidebarStatus = s;
+      withSelfMutation(() => {
+        renderSidebarNav();
+        renderConvBadge();
+        renderTurns();
+        renderTurnPopover();
+      });
+    } catch {
+      // Ignore transient RPC error
+    }
+  }
+
   async function refreshConversationAndTurns(): Promise<void> {
+    void refreshSidebarStatus();
     const cid = activeConversationId();
     if (!cid) {
       state.convId = '';
       state.convSummary = null;
       state.convOpen = false;
+      state.turnPopIdx = null;
       state.turnMap.clear();
       renderConvBadge();
+      renderTurnPopover();
       return;
     }
     if (cid !== state.convId) {
       state.convId = cid;
       state.convSummary = null;
       state.convOpen = false;
+      state.turnPopIdx = null;
       state.turnMap.clear();
+      renderTurnPopover();
     }
     try {
       const conv = await rpc<ConversationUsageSummary>('conversation', { conversationId: cid });
@@ -578,7 +704,11 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       pill.addEventListener('click', (e) => {
         e.stopPropagation();
         state.convOpen = !state.convOpen;
-        if (state.convOpen) void refreshConversationAndTurns();
+        if (state.convOpen) {
+          state.turnPopIdx = null;
+          renderTurnPopover();
+          void refreshConversationAndTurns();
+        }
         renderConvBadge();
       });
       wrap.append(pill);
@@ -590,20 +720,28 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     const pill = wrap.querySelector<HTMLButtonElement>('.ab-conv-pill')!;
     const valSpan = pill.querySelector<HTMLElement>('.ab-conv-val')!;
     const cs = state.convSummary;
+    const l = loc();
     pill.setAttribute('aria-expanded', String(state.convOpen));
+    const ss = state.sidebarStatus;
+    const minPct = ss?.minRemainingPercent ?? null;
+    const isLow = Boolean(ss?.isLow);
+    const isCritical = Boolean(isLow && minPct !== null && ss && minPct <= Math.max(5, Math.floor(ss.lowQuotaThreshold / 2)));
+    pill.classList.toggle('is-low', isLow && !isCritical);
+    pill.classList.toggle('is-critical', isCritical);
 
     if (cs) {
       const mode: InlineDisplayMode = cs.displayMode ?? 'both';
       const est5h = cs.estimate5h ?? cs.estimate;
       const estWeekly = cs.estimateWeekly ?? cs.estimate;
-      valSpan.textContent = formatInlineEstimate(mode, est5h, estWeekly);
-      pill.title = `本会话估算 | 5h 窗口: ${fmtEstimate(est5h, true)} | 周额度: ${fmtEstimate(estWeekly, true)} | Token: ${fmtCompactTokens(cs.totalTokens)}`;
+      valSpan.textContent = formatInlineEstimate(mode, est5h, estWeekly, l);
+      pill.title = `${t(l, 'convEstTitle')} | ${t(l, 'win5h')}: ${fmtEstimate(est5h, true, l)} | ${t(l, 'winWeekly')}: ${fmtEstimate(estWeekly, true, l)} | Token: ${fmtCompactTokens(cs.totalTokens, l)}`;
     } else {
       valSpan.textContent = '…';
-      pill.title = '正在估算本会话额度';
+      pill.title = t(l, 'convEstTitle');
     }
 
     if (convPopEl && state.convOpen && cs) {
+      convPopEl.setAttribute('aria-label', t(l, 'convEstTitle'));
       const mode: InlineDisplayMode = cs.displayMode ?? 'both';
       const est5h = cs.estimate5h ?? cs.estimate;
       const estWeekly = cs.estimateWeekly ?? cs.estimate;
@@ -621,43 +759,131 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
               .map((m) => {
                 const usdPart =
                   m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null
-                    ? ` / ${fmtUsd(m.apiEquivalentUsd, 'ok').replace(/^≈\s*/, '')}`
+                    ? ` / ${fmtUsd(m.apiEquivalentUsd, 'ok', l).replace(/^≈\s*/, '')}`
                     : '';
-                return `<div class="ab-pop-mrow"><span class="ab-pop-mname" title="${esc(m.model)}">${esc(m.model)}</span><span class="ab-pop-mval">${esc(fmtCompactTokens(m.totalTokens))}${esc(usdPart)}</span></div>`;
+                return `<div class="ab-pop-mrow"><span class="ab-pop-mname" title="${esc(m.model)}">${esc(m.model)}</span><span class="ab-pop-mval">${esc(fmtCompactTokens(m.totalTokens, l))}${esc(usdPart)}</span></div>`;
               })
-              .join('')}${cs.models.length > 4 ? `<div class="ab-pop-mrow"><span>其余 ${cs.models.length - 4} 个模型</span><span>已计入汇总</span></div>` : ''}</div>`
+              .join('')}${cs.models.length > 4 ? `<div class="ab-pop-mrow"><span>+${cs.models.length - 4} ${esc(t(l, 'modelsCountUnit'))}</span><span>${esc(t(l, 'pricedPrefix'))}</span></div>` : ''}</div>`
           : '';
-      const unbenchNote = unbenchList.length > 0 ? ` / 未计入: ${unbenchList.join(', ')}` : '';
+      const unbenchNote = unbenchList.length > 0 ? ` / ${unbenchList.join(', ')}` : '';
+      const wkBtn = l === 'zh' ? '周' : 'Wk';
       convPopEl.innerHTML = `
         <div class="ab-pop-head">
-          <span class="ab-pop-title">本会话估算${isIncomplete ? '<span class="ab-pop-tag">部分</span>' : ''}</span>
-          <div class="ab-pop-seg" role="group" aria-label="显示窗口">
+          <span class="ab-pop-title">${esc(t(l, 'convEstTitle'))}${isIncomplete ? `<span class="ab-pop-tag">${esc(t(l, 'partialTag'))}</span>` : ''}</span>
+          <div class="ab-pop-seg" role="group" aria-label="${esc(t(l, 'prefInlineMode'))}">
             <button type="button" class="ab-pop-seg-btn" data-ab-mode="5h" aria-pressed="${mode === '5h'}">5h</button>
-            <button type="button" class="ab-pop-seg-btn" data-ab-mode="weekly" aria-pressed="${mode === 'weekly'}">周</button>
-            <button type="button" class="ab-pop-seg-btn" data-ab-mode="both" aria-pressed="${mode === 'both'}">双显</button>
+            <button type="button" class="ab-pop-seg-btn" data-ab-mode="weekly" aria-pressed="${mode === 'weekly'}">${wkBtn}</button>
+            <button type="button" class="ab-pop-seg-btn" data-ab-mode="both" aria-pressed="${mode === 'both'}">${esc(t(l, 'bothMode'))}</button>
           </div>
         </div>
         <div class="ab-pop-grid">
           <div class="ab-pop-metric" data-active="${mode === '5h' || mode === 'both' ? '1' : '0'}">
-            <span class="ab-pop-mlabel">5h 窗口</span>
-            <span class="ab-pop-mval">${esc(fmtEstimate(est5h, true))}</span>
+            <span class="ab-pop-mlabel">${esc(t(l, 'win5h'))}</span>
+            <span class="ab-pop-mval">${esc(fmtEstimate(est5h, true, l))}</span>
           </div>
           <div class="ab-pop-metric" data-active="${mode === 'weekly' || mode === 'both' ? '1' : '0'}">
-            <span class="ab-pop-mlabel">周额度</span>
-            <span class="ab-pop-mval">${esc(fmtEstimate(estWeekly, true))}</span>
+            <span class="ab-pop-mlabel">${esc(t(l, 'winWeekly'))}</span>
+            <span class="ab-pop-mval">${esc(fmtEstimate(estWeekly, true, l))}</span>
           </div>
         </div>
         <div class="ab-pop-sep">
-          <div class="ab-pop-row"><span class="ab-pop-k">Token</span><span class="ab-pop-v">${esc(fmtCompactTokens(cs.totalTokens))}</span></div>
-          <div class="ab-pop-row"><span class="ab-pop-k">API 等值</span><span class="ab-pop-v">${esc(fmtUsd(cs.apiEquivalentUsd, cs.apiEquivalentStatus))}</span></div>
-          <div class="ab-pop-row"><span class="ab-pop-k">请求数</span><span class="ab-pop-v">${cs.requestCount} 次</span></div>
+          <div class="ab-pop-row"><span class="ab-pop-k">Token</span><span class="ab-pop-v">${esc(fmtCompactTokens(cs.totalTokens, l))}</span></div>
+          <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colApi'))}</span><span class="ab-pop-v">${esc(fmtUsd(cs.apiEquivalentUsd, cs.apiEquivalentStatus, l))}</span></div>
+          <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colReq'))}</span><span class="ab-pop-v">${cs.requestCount}</span></div>
         </div>
         ${modelsHtml}
-        <div class="ab-pop-foot">${esc(planLabel(est5h.planKey))} / ${isIndirect ? 'API 间接推算' : 'ModelDial 基准'}${esc(unbenchNote)}</div>
+        <div class="ab-pop-foot">${esc(planLabel(est5h.planKey))} / ${esc(isIndirect ? t(l, 'indirectTag') : 'ModelDial')}${esc(unbenchNote)}</div>
       `;
     } else {
       convPopEl?.removeAttribute('data-open');
     }
+  }
+
+  function renderTurnPopover(): void {
+    const buttons = document.querySelectorAll<HTMLButtonElement>(`.${TURN_CLASS}[data-ab-turn]`);
+    for (const b of buttons) {
+      const idx = Number(b.getAttribute('data-ab-turn'));
+      b.setAttribute('aria-expanded', String(state.turnPopIdx !== null && idx === state.turnPopIdx));
+    }
+    if (!turnPopEl || state.turnPopIdx === null) {
+      turnPopEl?.removeAttribute('data-open');
+      return;
+    }
+    const tu = state.turnMap.get(state.turnPopIdx);
+    const anchor = document.querySelector<HTMLButtonElement>(`.${TURN_CLASS}[data-ab-turn="${state.turnPopIdx}"]`);
+    if (!tu || !anchor) {
+      state.turnPopIdx = null;
+      turnPopEl.removeAttribute('data-open');
+      return;
+    }
+    const l = loc();
+    const mode: InlineDisplayMode = tu.displayMode ?? state.convSummary?.displayMode ?? 'both';
+    const est5h = tu.estimate5h ?? tu.estimate;
+    const estWeekly = tu.estimateWeekly ?? tu.estimate;
+    const isIncomplete = est5h.isIncomplete || estWeekly.isIncomplete;
+    const isIndirect = est5h.isIndirect || estWeekly.isIndirect;
+    const wkBtn = l === 'zh' ? '周' : 'Wk';
+    const models = tu.models ?? [];
+    const modelsHtml =
+      models.length > 0
+        ? `<div class="ab-pop-models">${models
+            .slice(0, 4)
+            .map((m) => {
+              const usdPart =
+                m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null
+                  ? ` / ${fmtUsd(m.apiEquivalentUsd, 'ok', l).replace(/^≈\s*/, '')}`
+                  : '';
+              return `<div class="ab-pop-mrow"><span class="ab-pop-mname" title="${esc(m.model)}">${esc(m.model)}</span><span class="ab-pop-mval">${esc(fmtCompactTokens(m.totalTokens, l))}${esc(usdPart)}</span></div>`;
+            })
+            .join('')}</div>`
+        : '';
+    const cacheRow =
+      tu.cacheHitPercent !== null && tu.cacheHitPercent !== undefined
+        ? `<div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'cacheHitLabel'))}</span><span class="ab-pop-v">${tu.cacheHitPercent.toFixed(1)}%</span></div>`
+        : '';
+    const subToks = tu.subagentTokens ?? 0;
+    const subRow =
+      subToks > 0 && tu.totalTokens > 0
+        ? `<div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'subagentShareLabel'))}</span><span class="ab-pop-v">${Math.min(100, (subToks / tu.totalTokens) * 100).toFixed(0)}% (${esc(fmtCompactTokens(subToks, l))} / ${tu.subagentRequests ?? 0})</span></div>`
+        : '';
+
+    turnPopEl.setAttribute('aria-label', t(l, 'turnEstTitle'));
+    turnPopEl.innerHTML = `
+      <div class="ab-pop-head">
+        <span class="ab-pop-title">${esc(t(l, 'turnEstTitle'))}${isIncomplete ? `<span class="ab-pop-tag">${esc(t(l, 'partialTag'))}</span>` : ''}</span>
+        <div class="ab-pop-seg" role="group" aria-label="${esc(t(l, 'prefInlineMode'))}">
+          <button type="button" class="ab-pop-seg-btn" data-ab-mode="5h" aria-pressed="${mode === '5h'}">5h</button>
+          <button type="button" class="ab-pop-seg-btn" data-ab-mode="weekly" aria-pressed="${mode === 'weekly'}">${wkBtn}</button>
+          <button type="button" class="ab-pop-seg-btn" data-ab-mode="both" aria-pressed="${mode === 'both'}">${esc(t(l, 'bothMode'))}</button>
+        </div>
+      </div>
+      <div class="ab-pop-grid">
+        <div class="ab-pop-metric" data-active="${mode === '5h' || mode === 'both' ? '1' : '0'}">
+          <span class="ab-pop-mlabel">${esc(t(l, 'win5h'))}</span>
+          <span class="ab-pop-mval">${esc(fmtEstimate(est5h, true, l))}</span>
+        </div>
+        <div class="ab-pop-metric" data-active="${mode === 'weekly' || mode === 'both' ? '1' : '0'}">
+          <span class="ab-pop-mlabel">${esc(t(l, 'winWeekly'))}</span>
+          <span class="ab-pop-mval">${esc(fmtEstimate(estWeekly, true, l))}</span>
+        </div>
+      </div>
+      <div class="ab-pop-sep">
+        <div class="ab-pop-row"><span class="ab-pop-k">Token</span><span class="ab-pop-v">${esc(fmtCompactTokens(tu.totalTokens, l))}</span></div>
+        ${cacheRow}
+        <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colApi'))}</span><span class="ab-pop-v">${esc(fmtUsd(tu.apiEquivalentUsd, tu.apiEquivalentStatus, l))}</span></div>
+        <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colReq'))}</span><span class="ab-pop-v">${tu.requestCount}</span></div>
+        ${subRow}
+      </div>
+      ${modelsHtml}
+      <div class="ab-pop-foot">${esc(planLabel(est5h.planKey))} / ${esc(isIndirect ? t(l, 'indirectTag') : 'ModelDial')}</div>
+    `;
+    turnPopEl.setAttribute('data-open', '1');
+    const r = anchor.getBoundingClientRect();
+    const popH = turnPopEl.offsetHeight || 220;
+    const placeBelow = r.bottom + 6 + popH <= window.innerHeight - 12;
+    const topPos = placeBelow ? r.bottom + 6 : Math.max(12, r.top - popH - 6);
+    turnPopEl.style.top = `${Math.round(topPos)}px`;
+    turnPopEl.style.left = `${Math.round(Math.max(12, Math.min(window.innerWidth - 292, r.left)))}px`;
   }
 
   function renderTurns(): void {
@@ -711,39 +937,50 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         continue;
       }
 
-      const t = state.turnMap.get(turnIndex);
-      if (!t || t.status === 'unavailable' || t.requestCount === 0) {
+      const tu = state.turnMap.get(turnIndex);
+      if (!tu || tu.status === 'unavailable' || tu.requestCount === 0) {
         existingFooter?.remove();
         continue;
       }
 
-      const mode: InlineDisplayMode = t.displayMode ?? state.convSummary?.displayMode ?? 'both';
-      const est5h = t.estimate5h ?? t.estimate;
-      const estWeekly = t.estimateWeekly ?? t.estimate;
-      if (t.status !== 'zero' && est5h.status === 'unavailable' && estWeekly.status === 'unavailable') {
+      const mode: InlineDisplayMode = tu.displayMode ?? state.convSummary?.displayMode ?? 'both';
+      const est5h = tu.estimate5h ?? tu.estimate;
+      const estWeekly = tu.estimateWeekly ?? tu.estimate;
+      if (tu.status !== 'zero' && est5h.status === 'unavailable' && estWeekly.status === 'unavailable') {
         existingFooter?.remove();
         continue;
       }
 
+      const l = loc();
       let text: string;
       let title: string;
-      if (t.status === 'zero') {
-        text = formatInlineEstimate(mode, est5h, estWeekly);
-        title = '该轮无 Token 消耗';
+      if (tu.status === 'zero') {
+        text = formatInlineEstimate(mode, est5h, estWeekly, l);
+        title = l === 'zh' ? '该轮无 Token 消耗' : 'No token usage in this turn';
       } else {
-        const partial = (mode === '5h' ? est5h.isIncomplete : mode === 'weekly' ? estWeekly.isIncomplete : est5h.isIncomplete || estWeekly.isIncomplete) ? ' (部分)' : '';
-        text = `${formatInlineEstimate(mode, est5h, estWeekly)}${partial}`;
-        title = `本轮整轮估算 | 5h 窗口 ${fmtEstimate(est5h, true)} | 周额度 ${fmtEstimate(estWeekly, true)} | ${fmtCompactTokens(t.totalTokens)} | ${fmtUsd(t.apiEquivalentUsd, t.apiEquivalentStatus)} (${planLabel(est5h.planKey)})`;
+        const partial = (mode === '5h' ? est5h.isIncomplete : mode === 'weekly' ? estWeekly.isIncomplete : est5h.isIncomplete || estWeekly.isIncomplete) ? ` (${t(l, 'partialTag')})` : '';
+        text = `${formatInlineEstimate(mode, est5h, estWeekly, l)}${partial}`;
+        title = `${t(l, 'turnEstTitle')} | ${t(l, 'win5h')} ${fmtEstimate(est5h, true, l)} | ${t(l, 'winWeekly')} ${fmtEstimate(estWeekly, true, l)} | ${fmtCompactTokens(tu.totalTokens, l)} | ${fmtUsd(tu.apiEquivalentUsd, tu.apiEquivalentStatus, l)} (${planLabel(est5h.planKey)})`;
       }
 
-      let label: HTMLElement;
+      const ensureTurnBtn = (existing: HTMLElement | undefined): HTMLButtonElement => {
+        if (existing && existing.tagName === 'BUTTON') {
+          return existing as HTMLButtonElement;
+        }
+        existing?.remove();
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        return btn;
+      };
+
+      let label: HTMLButtonElement;
       if (toolbarRow) {
         existingFooter?.remove();
         activeToolbars.add(toolbarRow);
         const existingToolbarLabels = [...toolbarRow.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)];
-        label = existingToolbarLabels[0] ?? document.createElement('span');
+        label = ensureTurnBtn(existingToolbarLabels[0]);
         for (let i = 1; i < existingToolbarLabels.length; i++) existingToolbarLabels[i].remove();
-        label.className = `${TURN_CLASS} ${TURN_CLASS}-toolbar`;
+        label.className = `${TURN_CLASS} ${TURN_CLASS}-toolbar ab-turn-btn`;
         label.setAttribute('data-antibar-root', 'turn-est');
         label.style.marginLeft = '';
         label.style.fontFamily = '';
@@ -766,9 +1003,9 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
           resp.append(footer);
         }
         const existingFooterLabels = [...footer.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)];
-        label = existingFooterLabels[0] ?? document.createElement('span');
+        label = ensureTurnBtn(existingFooterLabels[0]);
         for (let i = 1; i < existingFooterLabels.length; i++) existingFooterLabels[i].remove();
-        label.className = TURN_CLASS;
+        label.className = `${TURN_CLASS} ab-turn-btn`;
         label.setAttribute('data-antibar-root', 'turn-est');
         label.style.marginLeft = '0';
         label.style.marginRight = '0';
@@ -777,6 +1014,22 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         }
       }
 
+      if (!label.dataset.abBound) {
+        label.dataset.abBound = '1';
+        label.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const idx = Number(label.getAttribute('data-ab-turn'));
+          if (!Number.isInteger(idx) || idx < 0) return;
+          state.convOpen = false;
+          renderConvBadge();
+          state.turnPopIdx = state.turnPopIdx === idx ? null : idx;
+          renderTurnPopover();
+        });
+      }
+      label.setAttribute('data-ab-turn', String(turnIndex));
+      label.setAttribute('aria-haspopup', 'dialog');
+      label.setAttribute('aria-controls', TURN_POP_ID);
+      label.setAttribute('aria-expanded', String(state.turnPopIdx === turnIndex));
       label.textContent = text;
       label.title = title;
     }
@@ -789,9 +1042,12 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         }
       }
     }
+    if (state.turnPopIdx !== null) {
+      renderTurnPopover();
+    }
   }
 
-  const onConvPopClick = (e: Event) => {
+  const onPopModeClick = (e: Event) => {
     e.stopPropagation();
     const target = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-ab-mode]');
     const nextMode = target?.getAttribute('data-ab-mode') as InlineDisplayMode | null;
@@ -804,21 +1060,29 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     }
     renderConvBadge();
     renderTurns();
+    renderTurnPopover();
     void rpc('setPreferences', { inlineDisplayMode: nextMode }).then(() => refreshConversationAndTurns());
   };
 
   const onDocClick = (e: MouseEvent) => {
-    const t = e.target as Node | null;
+    const tNode = e.target as Node | null;
     if (
       state.convOpen &&
       convPopEl &&
-      !convPopEl.contains(t) &&
-      !document.getElementById(CONV_WRAP_ID)?.contains(t)
+      !convPopEl.contains(tNode) &&
+      !document.getElementById(CONV_WRAP_ID)?.contains(tNode)
     ) {
       state.convOpen = false;
       renderConvBadge();
     }
-    const el = t instanceof Element ? t : null;
+    if (state.turnPopIdx !== null && turnPopEl && !turnPopEl.contains(tNode)) {
+      const clickedTurnBtn = (tNode instanceof Element ? tNode : null)?.closest(`.${TURN_CLASS}[data-ab-turn]`);
+      if (!clickedTurnBtn) {
+        state.turnPopIdx = null;
+        renderTurnPopover();
+      }
+    }
+    const el = tNode instanceof Element ? tNode : null;
     if (state.pageOpen && el) {
       const clickedNav = el.closest('aside, nav, [class*="bg-sidebar"]');
       const clickedOwn = el.closest(`#${SIDEBAR_NAV_ID}, #${PAGE_HOST_ID}`);
@@ -834,6 +1098,10 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         state.convOpen = false;
         renderConvBadge();
       }
+      if (state.turnPopIdx !== null) {
+        state.turnPopIdx = null;
+        renderTurnPopover();
+      }
       if (state.pageOpen) {
         void toggleUsagePage(false);
       }
@@ -842,6 +1110,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
 
   const onResize = () => {
     if (state.pageOpen) layoutPageHost();
+    if (state.turnPopIdx !== null) renderTurnPopover();
   };
 
   const onVisibility = () => {
@@ -851,7 +1120,8 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     }
   };
 
-  convPopEl.addEventListener('click', onConvPopClick);
+  convPopEl.addEventListener('click', onPopModeClick);
+  turnPopEl.addEventListener('click', onPopModeClick);
   document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onDocKeyDown);
   window.addEventListener('resize', onResize);
@@ -903,24 +1173,54 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     }
   };
 
+  window.__antibarNavigate = (conversationId: string) => {
+    const cid = String(conversationId ?? '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cid)) return;
+    state.convOpen = false;
+    state.turnPopIdx = null;
+    renderConvBadge();
+    renderTurnPopover();
+    void toggleUsagePage(false);
+    const links = [...document.querySelectorAll<HTMLAnchorElement>('aside a[href], nav a[href], [class*="bg-sidebar"] a[href]')];
+    const match = links.find((a) => {
+      const href = a.getAttribute('href') ?? '';
+      return href === `/c/${cid}` || href.startsWith(`/c/${cid}?`) || href.startsWith(`/c/${cid}/`);
+    });
+    if (match) {
+      match.click();
+      return;
+    }
+    try {
+      const nextUrl = `/c/${encodeURIComponent(cid)}`;
+      if (location.pathname !== nextUrl) {
+        location.assign(nextUrl);
+      }
+    } catch {
+      // Ignore navigation error
+    }
+  };
+
   window.__antibarCleanup = () => {
     disposed = true;
     observer.disconnect();
     clearInterval(bgTimer);
     if (scanTimer) clearTimeout(scanTimer);
-    convPopEl?.removeEventListener('click', onConvPopClick);
+    convPopEl?.removeEventListener('click', onPopModeClick);
+    turnPopEl?.removeEventListener('click', onPopModeClick);
     document.removeEventListener('click', onDocClick);
     document.removeEventListener('keydown', onDocKeyDown);
     window.removeEventListener('resize', onResize);
     document.removeEventListener('visibilitychange', onVisibility);
     document.getElementById(CONV_WRAP_ID)?.remove();
     document.getElementById(CONV_POP_ID)?.remove();
+    document.getElementById(TURN_POP_ID)?.remove();
     document.getElementById(SIDEBAR_NAV_ID)?.remove();
     document.getElementById(PAGE_HOST_ID)?.remove();
     document.querySelectorAll(`.${TURN_CLASS}, .${TURN_FOOTER_CLASS}`).forEach((n) => n.remove());
     document.getElementById(STYLE_ID)?.remove();
     delete window.__antibarResolve;
     delete window.__antibarRefresh;
+    delete window.__antibarNavigate;
   };
 
   renderSidebarNav();

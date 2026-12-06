@@ -84,6 +84,13 @@ const controller = createDashboardController({
       return fetchDashboard({ preset: args.preset, startMs: args.startMs, endMs: args.endMs, refresh: '0' });
     }
   },
+  async resetCalibration(args) {
+    await postApi('/api/calibration/reset', {});
+    return fetchDashboard({ preset: args.preset, startMs: args.startMs, endMs: args.endMs, refresh: '0' });
+  },
+  async navigateConversation(conversationId) {
+    await postApi('/api/navigate', { conversationId });
+  },
 });
 
 syncSidecarTheme();

@@ -6,7 +6,9 @@ import type {
   InlineDisplayMode,
   QuotaWindowKind,
   RangePreset,
+  SidebarQuotaSummary,
   TurnUsageSummary,
+  UiLocale,
   UsageDashboardPayload,
   UserPreferences,
 } from '../shared/types.js';
@@ -18,7 +20,7 @@ import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
 import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.1.2';
+export const PLUGIN_VERSION = '2.2.0';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
 
 export class UsageCore {
@@ -66,7 +68,30 @@ export class UsageCore {
             val.inlineDisplayMode === '5h' || val.inlineDisplayMode === 'weekly' || val.inlineDisplayMode === 'both'
               ? val.inlineDisplayMode
               : 'both';
-          this.prefsByAccount.set(acct, { planKey, windowKind, inlineDisplayMode });
+          const lowQuotaThreshold =
+            typeof val.lowQuotaThreshold === 'number' &&
+            (val.lowQuotaThreshold === 0 ||
+              val.lowQuotaThreshold === 10 ||
+              val.lowQuotaThreshold === 20 ||
+              val.lowQuotaThreshold === 30)
+              ? val.lowQuotaThreshold
+              : 20;
+          const locale: UiLocale =
+            val.locale === 'zh' || val.locale === 'en' || val.locale === 'auto'
+              ? val.locale
+              : 'auto';
+          const calibrationResetAtMs =
+            typeof val.calibrationResetAtMs === 'number' && Number.isFinite(val.calibrationResetAtMs) && val.calibrationResetAtMs > 0
+              ? val.calibrationResetAtMs
+              : undefined;
+          this.prefsByAccount.set(acct, {
+            planKey,
+            windowKind,
+            inlineDisplayMode,
+            lowQuotaThreshold,
+            locale,
+            calibrationResetAtMs,
+          });
         }
       }
     } catch {
@@ -105,6 +130,8 @@ export class UsageCore {
       planKey: null,
       windowKind: '5h' as const,
       inlineDisplayMode: 'both' as const,
+      lowQuotaThreshold: 20,
+      locale: 'auto' as const,
     };
     return {
       accountHash,
@@ -124,6 +151,22 @@ export class UsageCore {
       patch.inlineDisplayMode === 'both'
         ? patch.inlineDisplayMode
         : preferences.inlineDisplayMode;
+    const nextThreshold =
+      typeof patch.lowQuotaThreshold === 'number' &&
+      (patch.lowQuotaThreshold === 0 ||
+        patch.lowQuotaThreshold === 10 ||
+        patch.lowQuotaThreshold === 20 ||
+        patch.lowQuotaThreshold === 30)
+        ? patch.lowQuotaThreshold
+        : (preferences.lowQuotaThreshold ?? 20);
+    const nextLocale: UiLocale =
+      patch.locale === 'zh' || patch.locale === 'en' || patch.locale === 'auto'
+        ? patch.locale
+        : (preferences.locale ?? 'auto');
+    const nextResetAtMs =
+      typeof patch.calibrationResetAtMs === 'number' && Number.isFinite(patch.calibrationResetAtMs) && patch.calibrationResetAtMs > 0
+        ? patch.calibrationResetAtMs
+        : preferences.calibrationResetAtMs;
     const next: UserPreferences = {
       planKey:
         patch.planKey === 'pro' || patch.planKey === 'ultra5x' || patch.planKey === 'ultra20x'
@@ -136,10 +179,19 @@ export class UsageCore {
           ? patch.windowKind
           : preferences.windowKind,
       inlineDisplayMode: nextInline,
+      lowQuotaThreshold: nextThreshold,
+      locale: nextLocale,
+      calibrationResetAtMs: nextResetAtMs,
     };
     this.prefsByAccount.set(accountHash, next);
     this.savePreferences();
     return next;
+  }
+
+  resetCalibration(): UserPreferences {
+    const { accountHash } = this.resolveEffectivePlanAndWindow();
+    this.calibration.invalidateAccount(accountHash);
+    return this.setPreferences({ calibrationResetAtMs: Date.now() });
   }
 
   async getQuota(forceRefresh = false) {
@@ -210,12 +262,23 @@ export class UsageCore {
       this.localUsage,
       modelDial.entries,
       nowMs,
+      preferences.calibrationResetAtMs ?? 0,
     );
 
-    const quotaDeltas =
-      accountHash && accountHash !== 'default'
-        ? this.history.computeRangeDeltas(accountHash, quota.groups, range.startMs, range.endMs)
-        : [];
+    const lowThreshold = preferences.lowQuotaThreshold ?? 20;
+    const hasAccount = Boolean(accountHash && accountHash !== 'default');
+    const quotaDeltas = hasAccount
+      ? this.history.computeRangeDeltas(accountHash, quota.groups, range.startMs, range.endMs)
+      : [];
+    const quotaBurns = this.history.computeBurnEstimates(
+      hasAccount ? accountHash : '',
+      quota.groups,
+      nowMs,
+      lowThreshold,
+    );
+    const quotaTimeline = hasAccount
+      ? this.history.buildTimeline(accountHash, quota.groups, range.startMs, range.endMs)
+      : [];
 
     const localUsage = this.localUsage.summarizeRange(
       range.preset,
@@ -225,6 +288,8 @@ export class UsageCore {
       effectivePlanKey,
       effectiveWindow,
       cal.factor5h,
+      false,
+      cal.factorWeekly,
     );
 
     return {
@@ -235,27 +300,80 @@ export class UsageCore {
       detectedPlanKey,
       quota,
       quotaDeltas,
+      quotaBurns,
+      quotaTimeline,
       localUsage,
       modelDial,
       calibration: {
         factor5h: cal.factor5h,
         observedPp: cal.observedPp,
         segmentCount: cal.segmentCount,
+        factorWeekly: cal.factorWeekly,
+        observedWeeklyPp: cal.observedWeeklyPp,
+        weeklySegmentCount: cal.weeklySegmentCount,
+        byPool: cal.byPool,
+        records: cal.records,
+        resetAtMs: cal.resetAtMs,
       },
       update: this.updater.snapshot(),
       cdpAttached: this.cdpStatusProvider ? this.cdpStatusProvider() : undefined,
     };
   }
 
+  async getSidebarStatus(): Promise<SidebarQuotaSummary> {
+    const quota = await this.getQuota(false);
+    const { accountHash, preferences } = this.resolveEffectivePlanAndWindow();
+    const lowThreshold = preferences.lowQuotaThreshold ?? 20;
+    const nowMs = Date.now();
+    const hasAccount = Boolean(accountHash && accountHash !== 'default');
+    const burns = this.history.computeBurnEstimates(
+      hasAccount ? accountHash : '',
+      quota.groups,
+      nowMs,
+      lowThreshold,
+    );
+    const percents = quota.groups
+      .map((g) => g.remainingPercent)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const minRemainingPercent = percents.length > 0 ? Math.min(...percents) : null;
+    const isLow =
+      quota.status !== 'unavailable' &&
+      lowThreshold > 0 &&
+      minRemainingPercent !== null &&
+      minRemainingPercent <= lowThreshold;
+
+    return {
+      status: quota.status,
+      minRemainingPercent,
+      lowQuotaThreshold: lowThreshold,
+      isLow,
+      locale: preferences.locale ?? 'auto',
+      groups: quota.groups.map((g) => {
+        const b = burns[g.key];
+        return {
+          key: g.key,
+          label: g.label,
+          remainingPercent: g.remainingPercent,
+          resetTimeMs: g.resetTimeMs,
+          etaMinutes: b?.etaMinutes ?? null,
+          isLow: Boolean(b?.isLow),
+        };
+      }),
+    };
+  }
+
   getConversationSummary(conversationId: string): ConversationUsageSummary {
     const modelDial = this.modelDial.snapshot();
-    const { accountHash, effectivePlanKey, effectiveWindow, effectiveInlineMode } = this.resolveEffectivePlanAndWindow();
+    const { accountHash, preferences, effectivePlanKey, effectiveWindow, effectiveInlineMode } =
+      this.resolveEffectivePlanAndWindow();
     const cal = this.calibration.computeForAccount(
       accountHash,
       effectivePlanKey,
       this.history,
       this.localUsage,
       modelDial.entries,
+      Date.now(),
+      preferences.calibrationResetAtMs ?? 0,
     );
     return this.localUsage.summarizeConversation(
       conversationId,
@@ -264,18 +382,22 @@ export class UsageCore {
       effectiveWindow,
       effectiveInlineMode,
       cal.factor5h,
+      cal.factorWeekly,
     );
   }
 
   getTurnSummaries(conversationId: string, turnIndices: number[]): TurnUsageSummary[] {
     const modelDial = this.modelDial.snapshot();
-    const { accountHash, effectivePlanKey, effectiveWindow, effectiveInlineMode } = this.resolveEffectivePlanAndWindow();
+    const { accountHash, preferences, effectivePlanKey, effectiveWindow, effectiveInlineMode } =
+      this.resolveEffectivePlanAndWindow();
     const cal = this.calibration.computeForAccount(
       accountHash,
       effectivePlanKey,
       this.history,
       this.localUsage,
       modelDial.entries,
+      Date.now(),
+      preferences.calibrationResetAtMs ?? 0,
     );
     return this.localUsage.summarizeTurns(
       conversationId,
@@ -285,6 +407,7 @@ export class UsageCore {
       effectiveWindow,
       effectiveInlineMode,
       cal.factor5h,
+      cal.factorWeekly,
     );
   }
 }

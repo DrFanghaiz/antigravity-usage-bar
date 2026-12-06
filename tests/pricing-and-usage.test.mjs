@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { CalibrationEngine } from '../.test-dist/server/calibration.js';
+import { hashAccountEmail } from '../.test-dist/server/quotaClient.js';
+import { QuotaHistoryStore } from '../.test-dist/server/quotaHistory.js';
 import { calculateApiEquivalentUsd } from '../.test-dist/server/pricing.js';
 import { LocalUsageReader } from '../.test-dist/server/localUsage.js';
 import {
@@ -340,6 +343,13 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     );
     subDb.close();
 
+    const sumDb = new DatabaseSync(join(appDir, 'conversation_summaries.db'));
+    sumDb.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT);');
+    sumDb
+      .prepare('INSERT INTO conversation_summaries (conversation_id, title, preview) VALUES (?, ?, ?)')
+      .run('conv-1', '', '  Refactor\nAuth  Flow  ');
+    sumDb.close();
+
     const reader = new LocalUsageReader(appDir);
     const rangeRes = reader.summarizeRange('custom', t1 - 1000, t2 + 10_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
     assert.equal(rangeRes.status, 'ok');
@@ -351,6 +361,7 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     assert.equal(rangeRes.estimateWeekly.windowKind, 'weekly');
     assert.equal(rangeRes.topConversations.length, 1);
     assert.equal(rangeRes.topConversations[0].conversationId, 'conv-1');
+    assert.equal(rangeRes.topConversations[0].title, 'Refactor Auth Flow');
     assert.equal(rangeRes.topConversations[0].requestCount, 4);
     assert.equal(rangeRes.sparkline.length, 16);
     assert.equal(rangeRes.sparkline.reduce((s, p) => s + p.totalTokens, 0), 2_705_000);
@@ -385,11 +396,146 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     assert.ok((turnsRes[0].estimate5h.minPercent ?? 0) > (turnsRes[0].estimateWeekly.minPercent ?? 0));
     assert.equal(turnsRes[1].requestCount, 3); // primary + compaction step + child subagent!
     assert.equal(turnsRes[1].totalTokens, 1_605_000);
+    assert.equal(turnsRes[0].cacheHitPercent, 0);
+    assert.equal(turnsRes[0].subagentTokens, 0);
+    assert.equal(turnsRes[0].subagentRequests, 0);
+    assert.equal(turnsRes[0].models?.length, 1);
+    assert.equal(turnsRes[1].subagentTokens, 550_000);
+    assert.equal(turnsRes[1].subagentRequests, 1);
+    assert.ok((turnsRes[1].cacheHitPercent ?? 0) > 30);
+    assert.equal(turnsRes[1].models?.length, 2);
 
     // Empty window with readable DB => zero
     const zeroRes = reader.summarizeRange('custom', t2 + 20_000, t2 + 30_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
     assert.equal(zeroRes.status, 'zero');
     assert.equal(zeroRes.estimate.status, 'zero');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CalibrationEngine calibrates multi-pool 5h and weekly segments and honors resetAtMs', () => {
+  const root = mkdtempSync(join(tmpdir(), 'antibar-cal-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const convDir = join(appDir, 'conversations');
+    const histDir = join(root, 'history');
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(histDir, { recursive: true });
+
+    const tSeg1Start = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const tSeg1End = tSeg1Start + 20 * 60_000;
+    const tSeg2Start = Date.UTC(2026, 11, 5, 17, 0, 0);
+    const tSeg2End = tSeg2Start + 20 * 60_000;
+    const nowMs = tSeg2End + 15 * 60_000;
+
+    // Populate two Gemini 5h sessions (each ~12.7% predicted vs 20pp observed) + Claude weekly activity (~15% predicted vs 18pp observed)
+    const db = new DatabaseSync(join(convDir, 'conv-cal.db'));
+    db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    db.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-cal', 'conv-cal');
+    const insStep = db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)');
+    const insGen = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
+
+    insStep.run(0, 14, buildStepMetadata(tSeg1Start + 60_000));
+    insStep.run(1, 15, buildStepMetadata(tSeg1Start + 5 * 60_000));
+    insGen.run(1, buildGenMetadata({ stepIdx: 1, modelName: 'Gemini 4 Hydrogen (High)', input: 1_500_000, cache: 6_500_000, output: 0, requestId: 'cal-g1' }));
+
+    insStep.run(2, 14, buildStepMetadata(tSeg2Start + 60_000));
+    insStep.run(3, 15, buildStepMetadata(tSeg2Start + 5 * 60_000));
+    insGen.run(2, buildGenMetadata({ stepIdx: 3, modelName: 'Gemini 4 Hydrogen (High)', input: 1_500_000, cache: 6_500_000, output: 0, requestId: 'cal-g2' }));
+    insStep.run(4, 15, buildStepMetadata(tSeg2Start + 10 * 60_000));
+    insGen.run(3, buildGenMetadata({ stepIdx: 4, modelName: 'Claude 5 Sonnet', input: 15_000_000, cache: 0, output: 0, requestId: 'cal-c1' }));
+    db.close();
+
+    const history = new QuotaHistoryStore(histDir, 1);
+    const email = 'cal@example.com';
+    const hash = hashAccountEmail(email);
+    const snap = (tsMs, gemRem, gemReset, claudeRem, claudeReset) => ({
+      status: 'ok',
+      fetchedAtMs: tsMs,
+      lastSuccessAtMs: tsMs,
+      source: 'test',
+      errorMessage: null,
+      guidance: null,
+      accountChanged: false,
+      account: {
+        accountHash: hash,
+        email,
+        name: email,
+        planName: 'Pro',
+        tierName: 'Google AI Pro',
+        availablePromptCredits: 500,
+        availableFlowCredits: 100,
+      },
+      groups: [
+        {
+          key: 'pool:gemini:test',
+          label: 'Gemini 4',
+          remainingFraction: gemRem / 100,
+          remainingPercent: gemRem,
+          resetTimeIso: new Date(gemReset).toISOString(),
+          resetTimeMs: gemReset,
+          models: [],
+        },
+        {
+          key: 'pool:claude:test',
+          label: 'Claude 5',
+          remainingFraction: claudeRem / 100,
+          remainingPercent: claudeRem,
+          resetTimeIso: new Date(claudeReset).toISOString(),
+          resetTimeMs: claudeReset,
+          models: [],
+        },
+      ],
+    });
+
+    const reset5h1 = tSeg1Start + 5 * 3600_000;
+    const reset5h2 = tSeg2Start + 5 * 3600_000;
+    const resetWeekly = tSeg1Start + 7 * 86_400_000;
+    history.reconcileFetch(snap(tSeg1Start, 100, reset5h1, 100, resetWeekly));
+    history.reconcileFetch(snap(tSeg1End, 80, reset5h1, 100, resetWeekly));
+    history.reconcileFetch(snap(tSeg2Start, 100, reset5h2, 100, resetWeekly));
+    history.reconcileFetch(snap(tSeg2End, 80, reset5h2, 82, resetWeekly));
+
+    const benchmarks = [
+      ...FALLBACK_MODELDIAL_ENTRIES,
+      {
+        id: 'test-claude-weekly',
+        planKey: 'pro',
+        planLabel: 'AI Pro',
+        modelKey: 'claude-5-sonnet',
+        modelName: 'Claude 5 Sonnet',
+        weeklyTokens: 100_000_000,
+        weeklyApiUsd: null,
+        fiveHourTokens: 30_000_000,
+        fiveHourApiUsd: null,
+        sourceUrl: 'https://modeldial.com',
+      },
+    ];
+
+    const reader = new LocalUsageReader(appDir);
+    const cal = new CalibrationEngine();
+    const res = cal.computeForAccount(hash, 'pro', history, reader, benchmarks, nowMs, 0);
+
+    assert.equal(res.segmentCount, 2);
+    assert.equal(res.observedPp, 40);
+    assert.ok(res.factor5h > 1.05, `expected factor5h > 1.05, got ${res.factor5h}`);
+    assert.equal(res.weeklySegmentCount, 1);
+    assert.equal(res.observedWeeklyPp, 18);
+    assert.ok(res.factorWeekly > 1.0, `expected factorWeekly > 1.0, got ${res.factorWeekly}`);
+    assert.ok(res.byPool['pool:gemini:test']);
+    assert.ok(res.byPool['pool:claude:test']);
+    assert.ok(res.records.length === 3);
+
+    cal.invalidateAccount(hash);
+    const resetRes = cal.computeForAccount(hash, 'pro', history, reader, benchmarks, nowMs, nowMs);
+    assert.equal(resetRes.segmentCount, 0);
+    assert.equal(resetRes.weeklySegmentCount, 0);
+    assert.equal(resetRes.factor5h, 1);
+    assert.equal(resetRes.factorWeekly, 1);
+    assert.equal(resetRes.records.length, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -38,16 +39,42 @@ function isAllowedGitHubUrl(rawUrl: string): boolean {
   }
 }
 
+export function parseChecksumText(text: string, assetName: string): string | null {
+  const target = String(assetName || '').trim().toLowerCase();
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = line.match(/^([a-f0-9]{64})(?:\s+\*?(.+))?$/i);
+    if (!m) continue;
+    const hash = m[1].toLowerCase();
+    const file = (m[2] || '').trim().replace(/^\.\/+/, '').toLowerCase();
+    if (!file || !target || file === target || file.endsWith(`/${target}`)) {
+      return hash;
+    }
+  }
+  return null;
+}
+
+export function verifyBufferSha256(buf: Buffer, expectedHex: string): boolean {
+  const clean = String(expectedHex || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(clean)) return false;
+  const actual = createHash('sha256').update(buf).digest('hex').toLowerCase();
+  return actual === clean;
+}
+
 export function parseGitHubReleasePayload(raw: unknown, currentVersion: string): {
   latestVersion: string;
   hasUpdate: boolean;
   releaseUrl: string;
   assetName: string | null;
   assetUrl: string | null;
+  checksumUrl: string | null;
+  expectedSha256: string | null;
 } {
   const obj = (raw ?? {}) as {
     tag_name?: unknown;
     html_url?: unknown;
+    body?: unknown;
     assets?: Array<{ name?: unknown; browser_download_url?: unknown }>;
   };
   const tag = typeof obj.tag_name === 'string' ? obj.tag_name.trim() : '';
@@ -63,15 +90,24 @@ export function parseGitHubReleasePayload(raw: unknown, currentVersion: string):
 
   let assetName: string | null = null;
   let assetUrl: string | null = null;
+  let checksumUrl: string | null = null;
   const assets = Array.isArray(obj.assets) ? obj.assets : [];
   for (const a of assets) {
     const name = typeof a?.name === 'string' ? a.name.trim() : '';
     const dl = typeof a?.browser_download_url === 'string' ? a.browser_download_url.trim() : '';
-    if (name.endsWith('.zip') && isAllowedGitHubUrl(dl)) {
+    if (!isAllowedGitHubUrl(dl)) continue;
+    if (!assetUrl && name.endsWith('.zip')) {
       assetName = name;
       assetUrl = dl;
-      break;
+    } else if (!checksumUrl && (/^checksums?\.txt$/i.test(name) || name.endsWith('.sha256'))) {
+      checksumUrl = dl;
     }
+  }
+
+  let expectedSha256: string | null = null;
+  if (typeof obj.body === 'string') {
+    const m = obj.body.match(/SHA-?256[:：\s`]*([a-f0-9]{64})/i);
+    if (m) expectedSha256 = m[1].toLowerCase();
   }
 
   return {
@@ -80,6 +116,8 @@ export function parseGitHubReleasePayload(raw: unknown, currentVersion: string):
     releaseUrl,
     assetName,
     assetUrl,
+    checksumUrl,
+    expectedSha256,
   };
 }
 
@@ -275,6 +313,8 @@ export class UpdateManager {
     const tmpRoot = join(this.dataDir, 'tmp-update');
     const zipPath = join(tmpRoot, 'release.zip');
     const extractDir = join(tmpRoot, 'extracted');
+    const backupDir = join(tmpRoot, 'backup-prev');
+    let touchedInstallDir = false;
 
     try {
       rmSync(tmpRoot, { recursive: true, force: true });
@@ -283,6 +323,7 @@ export class UpdateManager {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 30_000);
       let buf: Buffer;
+      let checksumHex: string | null = null;
       try {
         const res = await fetchImpl(latest.assetUrl, {
           headers: { 'User-Agent': 'antigravity-usage-bar' },
@@ -298,8 +339,38 @@ export class UpdateManager {
           throw new Error('安装包大小异常');
         }
         buf = Buffer.from(ab);
+
+        // Fetch release metadata / checksums if available to verify SHA-256 before unpacking
+        try {
+          const apiRes = await fetchImpl(RELEASES_API_URL, {
+            headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'antigravity-usage-bar' },
+            signal: controller.signal,
+          });
+          if (apiRes.ok) {
+            const parsedMeta = parseGitHubReleasePayload(await apiRes.json(), this.currentVersion);
+            if (parsedMeta.expectedSha256) {
+              checksumHex = parsedMeta.expectedSha256;
+            }
+            if (!checksumHex && parsedMeta.checksumUrl && isAllowedGitHubUrl(parsedMeta.checksumUrl)) {
+              const chkRes = await fetchImpl(parsedMeta.checksumUrl, {
+                headers: { 'User-Agent': 'antigravity-usage-bar' },
+                redirect: 'follow',
+                signal: controller.signal,
+              });
+              if (chkRes.ok && (!chkRes.url || isAllowedGitHubUrl(chkRes.url))) {
+                checksumHex = parseChecksumText(await chkRes.text(), latest.assetName ?? '');
+              }
+            }
+          }
+        } catch {
+          // Optional checksum fetch fallback
+        }
       } finally {
         clearTimeout(timer);
+      }
+
+      if (checksumHex && !verifyBufferSha256(buf, checksumHex)) {
+        throw new Error('安装包 SHA-256 校验失败，已中止更新');
       }
 
       writeFileSync(zipPath, buf);
@@ -325,6 +396,10 @@ export class UpdateManager {
         throw new Error('插件包标识不匹配');
       }
 
+      if (existsSync(installDir)) {
+        cpSync(installDir, backupDir, { recursive: true, force: true });
+      }
+      touchedInstallDir = true;
       mkdirSync(installDir, { recursive: true });
       cpSync(extractDir, installDir, { recursive: true, force: true });
 
@@ -338,15 +413,24 @@ export class UpdateManager {
         assetName: latest.assetName,
         assetUrl: latest.assetUrl,
         checkedAtIso: new Date().toISOString(),
-        message: `已安装 v${nextVer}，Sidecar 正在自动重载（建议稍后重启 Antigravity 完成全部刷新）`,
+        message: `已安装 v${nextVer}${checksumHex ? ' (SHA-256 已校验)' : ''}，Sidecar 正在自动重载（建议稍后重启 Antigravity 完成全部刷新）`,
       };
       this.save();
       return { ...this.state };
     } catch (err) {
+      let rollbackNote = '';
+      if (touchedInstallDir && existsSync(backupDir)) {
+        try {
+          cpSync(backupDir, installDir, { recursive: true, force: true });
+          rollbackNote = '（已自动回滚至上一版本）';
+        } catch {
+          rollbackNote = '（自动回滚失败）';
+        }
+      }
       this.state = {
         ...this.state,
         status: 'error',
-        message: `更新失败: ${err instanceof Error ? err.message : String(err)}`,
+        message: `更新失败${rollbackNote}: ${err instanceof Error ? err.message : String(err)}`,
       };
       this.save();
       return this.snapshot();

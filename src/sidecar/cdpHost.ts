@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AntigravityPlanKey, InlineDisplayMode, QuotaWindowKind, RangePreset } from '../shared/types.js';
+import type { AntigravityPlanKey, InlineDisplayMode, QuotaWindowKind, RangePreset, UiLocale } from '../shared/types.js';
 import type { UsageCore } from '../server/usageCore.js';
 
 interface CdpTarget {
@@ -46,7 +46,12 @@ export function startCdpHost(
   core: UsageCore,
   injectScriptPath: string,
   getWebUiUrl: () => string = () => '',
-): { stop: () => void; isAttached: () => boolean; notifyRefresh: () => void } {
+): {
+  stop: () => void;
+  isAttached: () => boolean;
+  notifyRefresh: () => void;
+  navigateConversation: (conversationId: string) => boolean;
+} {
   let stopped = false;
   let scriptCache = '';
   let scriptHash = '';
@@ -108,7 +113,23 @@ export function startCdpHost(
             params.inlineDisplayMode === 'both'
               ? (params.inlineDisplayMode as InlineDisplayMode)
               : undefined,
+          lowQuotaThreshold:
+            typeof params.lowQuotaThreshold === 'number' &&
+            (params.lowQuotaThreshold === 0 ||
+              params.lowQuotaThreshold === 10 ||
+              params.lowQuotaThreshold === 20 ||
+              params.lowQuotaThreshold === 30)
+              ? params.lowQuotaThreshold
+              : undefined,
+          locale:
+            params.locale === 'zh' || params.locale === 'en' || params.locale === 'auto'
+              ? (params.locale as UiLocale)
+              : undefined,
         });
+      } else if (method === 'resetCalibration') {
+        result = core.resetCalibration();
+      } else if (method === 'sidebarStatus') {
+        result = await core.getSidebarStatus();
       } else if (method === 'syncModelDial') {
         result = await core.syncModelDial(Boolean(params.force));
       } else if (method === 'conversation') {
@@ -271,6 +292,27 @@ export function startCdpHost(
           // Ignore send failure
         }
       }
+    },
+    navigateConversation: (conversationId: string): boolean => {
+      if (!/^[a-zA-Z0-9_-]{4,128}$/.test(conversationId)) return false;
+      let sent = false;
+      for (const sess of sessions.values()) {
+        try {
+          if (sess.ws.readyState === WebSocket.OPEN) {
+            sess.ws.send(
+              JSON.stringify({
+                id: 999997,
+                method: 'Runtime.evaluate',
+                params: { expression: `globalThis.__antibarNavigate?.(${JSON.stringify(conversationId)})` },
+              }),
+            );
+            sent = true;
+          }
+        } catch {
+          // Ignore send failure
+        }
+      }
+      return sent;
     },
     stop: () => {
       stopped = true;

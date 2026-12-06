@@ -194,3 +194,92 @@ test('computeGroupDelta splits across reset boundaries, flags partial gaps, and 
   assert.equal(startFromFullDelta.segments[0].endPercent, 47.3);
   assert.equal(startFromFullDelta.deltaPp, 52.7);
 });
+
+test('QuotaHistoryStore.buildTimeline preserves chronological points, flags resets, and bounds density', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-tl-'));
+  try {
+    const store = new QuotaHistoryStore(dir, 1);
+    const base = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const email = 'timeline@example.com';
+    const hash = hashAccountEmail(email);
+
+    // Record 120 samples spaced 1 minute apart with a mid-stream reset jump (+40%)
+    for (let i = 0; i < 120; i++) {
+      const rem = i < 60 ? Math.max(20, 80 - i) : Math.max(40, 100 - (i - 60) * 0.5);
+      store.reconcileFetch(makeOkSnapshot(email, rem, base + i * 60_000, base + 6 * 3600_000));
+    }
+
+    const series = store.buildTimeline(
+      hash,
+      [
+        {
+          key: 'pool:gemini:test',
+          label: 'Gemini 4',
+          remainingFraction: 0.7,
+          remainingPercent: 70,
+          resetTimeIso: null,
+          resetTimeMs: null,
+          models: [],
+        },
+      ],
+      base - 1000,
+      base + 130 * 60_000,
+      20,
+    );
+
+    assert.equal(series.length, 1);
+    const pts = series[0].points;
+    assert.ok(pts.length >= 18 && pts.length <= 24, `expected bounded point count near 20, got ${pts.length}`);
+    assert.equal(pts[0].tsMs, base);
+    assert.equal(pts[pts.length - 1].tsMs, base + 119 * 60_000);
+    assert.ok(pts.some((p) => p.isReset === true), 'reset jump should retain isReset marker');
+    for (let i = 1; i < pts.length; i++) {
+      assert.ok(pts[i].tsMs > pts[i - 1].tsMs);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('QuotaHistoryStore.computeBurnEstimates computes rate, ETA, and low-quota alert flag', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-burn-'));
+  try {
+    const store = new QuotaHistoryStore(dir, 1);
+    const t0 = Date.UTC(2026, 11, 6, 9, 0, 0);
+    const nowMs = t0 + 30 * 60_000;
+    const resetMs = nowMs + 5 * 3600_000;
+    const email = 'burn@example.com';
+    const hash = hashAccountEmail(email);
+
+    // 50% -> 40% over 30m => 20 pp/h burn rate, 40% left => ~120 min ETA (before 5h reset)
+    store.reconcileFetch(makeOkSnapshot(email, 50, t0, resetMs));
+    store.reconcileFetch(makeOkSnapshot(email, 40, nowMs, resetMs));
+
+    const groups = [
+      {
+        key: 'pool:gemini:test',
+        label: 'Gemini 4',
+        remainingFraction: 0.4,
+        remainingPercent: 40,
+        resetTimeIso: new Date(resetMs).toISOString(),
+        resetTimeMs: resetMs,
+        models: [],
+      },
+    ];
+
+    const warnAt45 = store.computeBurnEstimates(hash, groups, nowMs, 45);
+    const burn45 = warnAt45['pool:gemini:test'];
+    assert.ok(burn45);
+    assert.equal(burn45.burnRatePpPerHour, 20);
+    assert.equal(burn45.etaMinutes, 120);
+    assert.equal(burn45.isLow, true);
+
+    const warnAt20 = store.computeBurnEstimates(hash, groups, nowMs, 20);
+    assert.equal(warnAt20['pool:gemini:test'].isLow, false);
+
+    const warnOff = store.computeBurnEstimates(hash, groups, nowMs, 0);
+    assert.equal(warnOff['pool:gemini:test'].isLow, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

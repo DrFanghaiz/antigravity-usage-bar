@@ -1,14 +1,18 @@
+import { resolveLocale, t, type ResolvedLocale } from '../shared/i18n.js';
 import type {
   AntigravityPlanKey,
   DailyUsageBucket,
   GroupRangeDelta,
   HeatmapBucket,
   InlineDisplayMode,
+  QuotaBurnEstimate,
   QuotaEstimateResult,
   QuotaGroup,
+  QuotaTimelineSeries,
   QuotaWindowKind,
   RangePreset,
   SparklinePoint,
+  UiLocale,
   UsageDashboardPayload,
 } from '../shared/types.js';
 
@@ -24,6 +28,8 @@ export interface DashboardTransport {
     planKey?: AntigravityPlanKey | null;
     windowKind?: QuotaWindowKind;
     inlineDisplayMode?: InlineDisplayMode;
+    lowQuotaThreshold?: number;
+    locale?: UiLocale;
     preset: RangePreset;
     startMs?: number;
     endMs?: number;
@@ -31,6 +37,8 @@ export interface DashboardTransport {
   syncModelDial(args: { preset: RangePreset; startMs?: number; endMs?: number }): Promise<UsageDashboardPayload>;
   checkUpdate(args: { preset: RangePreset; startMs?: number; endMs?: number }): Promise<UsageDashboardPayload>;
   applyUpdate(args: { preset: RangePreset; startMs?: number; endMs?: number }): Promise<UsageDashboardPayload>;
+  resetCalibration?: (args: { preset: RangePreset; startMs?: number; endMs?: number }) => Promise<UsageDashboardPayload>;
+  navigateConversation?: (conversationId: string) => Promise<void>;
 }
 
 interface UiState {
@@ -48,6 +56,9 @@ interface UiState {
   expandedSegments: Set<string>;
   selectedDayKey: string | null;
   lastAccountHash: string;
+  exportOpen: boolean;
+  calDetailsOpen: boolean;
+  copiedCdpFlag: boolean;
 }
 
 function esc(value: unknown): string {
@@ -142,8 +153,129 @@ function planDisplayName(planKey: AntigravityPlanKey): string {
   return 'AI Pro';
 }
 
-function windowShortName(windowKind: QuotaWindowKind): string {
-  return windowKind === 'weekly' ? '周窗口' : '5h 窗口';
+function windowShortName(windowKind: QuotaWindowKind, loc: ResolvedLocale = 'zh'): string {
+  return windowKind === 'weekly' ? t(loc, 'winWeekly') : t(loc, 'win5h');
+}
+
+function fmtEtaMinutes(mins: number, loc: ResolvedLocale): string {
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  const dur = h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${Math.max(1, m)}m`;
+  return loc === 'en' ? `${t(loc, 'etaPrefix')}${dur} ${t(loc, 'etaSuffix')}` : `${t(loc, 'etaPrefix')} ${dur} ${t(loc, 'etaSuffix')}`;
+}
+
+function csvCell(val: unknown): string {
+  const s = String(val ?? '');
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function buildExportData(payload: UsageDashboardPayload, fmt: 'md' | 'csv' | 'json'): { filename: string; content: string; mime: string } {
+  const dateTag = new Date(payload.generatedAtMs).toISOString().slice(0, 10);
+  const baseName = `antigravity-usage-${payload.range.preset}-${dateTag}`;
+  if (fmt === 'json') {
+    return {
+      filename: `${baseName}.json`,
+      content: JSON.stringify(payload, null, 2),
+      mime: 'application/json;charset=utf-8',
+    };
+  }
+  if (fmt === 'csv') {
+    const lines: string[] = [
+      ['Section', 'Name', 'Requests', 'InputTokens', 'CacheReadTokens', 'OutputTokens', 'TotalTokens', 'ApiUsd', 'Est5h', 'EstWeekly', 'LastActive'].join(','),
+    ];
+    for (const m of payload.localUsage.models) {
+      lines.push(
+        [
+          'model',
+          m.model,
+          m.requestCount,
+          m.inputTokens,
+          m.cacheReadTokens,
+          m.outputTokens,
+          m.totalTokens,
+          m.apiEquivalentUsd ?? '',
+          '',
+          '',
+          '',
+        ]
+          .map(csvCell)
+          .join(','),
+      );
+    }
+    for (const c of payload.localUsage.topConversations ?? []) {
+      lines.push(
+        [
+          'conversation',
+          c.title ? `${c.title} (${c.conversationId.slice(0, 8)})` : c.conversationId,
+          c.requestCount,
+          '',
+          '',
+          '',
+          c.totalTokens,
+          c.apiEquivalentUsd ?? '',
+          fmtEstimatePct(c.estimate5h),
+          fmtEstimatePct(c.estimateWeekly),
+          new Date(c.lastActivityMs).toISOString(),
+        ]
+          .map(csvCell)
+          .join(','),
+      );
+    }
+    return {
+      filename: `${baseName}.csv`,
+      content: '\ufeff' + lines.join('\r\n') + '\r\n',
+      mime: 'text/csv;charset=utf-8',
+    };
+  }
+
+  const acct = payload.quota.account ? `${payload.quota.account.email} (${payload.quota.account.planName})` : 'Signed out';
+  const md: string[] = [
+    `# Antigravity Usage Report (${payload.range.preset})`,
+    '',
+    `- Account: ${acct}`,
+    `- Window: ${fmtShortDateTime(payload.range.startMs)} -> ${fmtShortDateTime(payload.range.endMs)}`,
+    `- Total Tokens: ${payload.localUsage.totalTokens.toLocaleString('en-US')} (Requests: ${payload.localUsage.totalRequests})`,
+    `- API Equivalent: ${fmtUsd(payload.localUsage.apiEquivalentUsd, payload.localUsage.apiEquivalentStatus)}`,
+    `- 5h Est: ${fmtEstimatePct(payload.localUsage.estimate5h)} / Weekly Est: ${fmtEstimatePct(payload.localUsage.estimateWeekly)}`,
+    '',
+    '## Models',
+    '',
+    '| Model | Requests | Input | Cache Read | Output | Total | API USD |',
+    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...payload.localUsage.models.map(
+      (m) =>
+        `| ${m.model} | ${m.requestCount} | ${m.inputTokens} | ${m.cacheReadTokens} | ${m.outputTokens} | ${m.totalTokens} | ${m.apiEquivalentUsd !== null ? `$${m.apiEquivalentUsd.toFixed(2)}` : '—'} |`,
+    ),
+    '',
+    '## Top Conversations',
+    '',
+    '| Conversation | Last Active | Requests | Tokens | 5h Est | Weekly Est | API USD |',
+    '| :--- | :--- | ---: | ---: | ---: | ---: | ---: |',
+    ...(payload.localUsage.topConversations ?? []).map(
+      (c) =>
+        `| ${(c.title || c.conversationId.slice(0, 10)).replace(/\|/g, '/')} | ${fmtShortDateTime(c.lastActivityMs)} | ${c.requestCount} | ${c.totalTokens} | ${fmtEstimatePct(c.estimate5h)} | ${fmtEstimatePct(c.estimateWeekly)} | ${fmtUsd(c.apiEquivalentUsd, c.apiEquivalentStatus)} |`,
+    ),
+  ];
+  return {
+    filename: `${baseName}.md`,
+    content: md.join('\n') + '\n',
+    mime: 'text/markdown;charset=utf-8',
+  };
+}
+
+function triggerDownload(filename: string, content: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.append(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 500);
 }
 
 function toneClass(pct: number | null): string {
@@ -199,6 +331,9 @@ export function createDashboardController(transport: DashboardTransport) {
     expandedSegments: new Set(),
     selectedDayKey: null,
     lastAccountHash: '',
+    exportOpen: false,
+    calDetailsOpen: false,
+    copiedCdpFlag: false,
   };
 
   let requestSeq = 0;
@@ -324,7 +459,7 @@ export function createDashboardController(transport: DashboardTransport) {
     );
   }
 
-  function renderQuotaCard(group: QuotaGroup, nowMs: number): string {
+  function renderQuotaCard(group: QuotaGroup, nowMs: number, loc: ResolvedLocale, burn?: QuotaBurnEstimate): string {
     const pct = group.remainingPercent;
     const tone = toneClass(pct);
     const pctText = pct !== null ? `${pct}%` : '—';
@@ -338,8 +473,15 @@ export function createDashboardController(transport: DashboardTransport) {
       pct !== null &&
       pct < 100;
     const weeklyBadge = isWeeklyCapped
-      ? `<span class="badge-soft badge-warn" title="当前剩余百分比受周额度上限约束（非 5h 窗口）">周额度受限</span>`
+      ? `<span class="badge-soft badge-warn" title="${loc === 'en' ? 'Remaining capped by weekly quota window' : '当前剩余百分比受周额度上限约束（非 5h 窗口）'}">${esc(t(loc, 'weeklyCapped'))}</span>`
       : '';
+    const etaBadge =
+      burn?.etaMinutes !== null && burn?.etaMinutes !== undefined
+        ? `<span class="badge-soft ${burn.isLow ? 'badge-warn' : 'badge-neutral'}" title="${burn.burnRatePpPerHour !== null ? `${burn.burnRatePpPerHour} pp/h` : ''}">${esc(fmtEtaMinutes(burn.etaMinutes, loc))}</span>`
+        : burn?.isLow
+          ? `<span class="badge-soft badge-danger">${esc(t(loc, 'lowQuotaAlert'))}</span>`
+          : '';
+    const lowCardCls = burn?.isLow ? (tone === 'critical' ? ' is-low-critical' : ' is-low-warn') : '';
     const isExpanded = state.expandedGroups.has(group.key);
     const chips = isExpanded
       ? `<div class="model-chips">${group.models
@@ -348,9 +490,9 @@ export function createDashboardController(transport: DashboardTransport) {
       : '';
 
     return `
-      <article class="quota-row-card" aria-label="${esc(group.label)}">
+      <article class="quota-row-card${lowCardCls}" aria-label="${esc(group.label)}">
         <div class="quota-card-main">
-          <div class="quota-ring-wrap" role="progressbar" aria-label="${esc(group.label)} 剩余 ${esc(pctText)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}">
+          <div class="quota-ring-wrap" role="progressbar" aria-label="${esc(group.label)} ${esc(pctText)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}">
             <svg class="quota-ring" viewBox="0 0 44 44" aria-hidden="true">
               <circle class="quota-ring-track" cx="22" cy="22" r="18" fill="none" stroke-width="4" />
               <circle class="quota-ring-fill ${tone || 'ok'}" cx="22" cy="22" r="18" fill="none" stroke-width="4" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 22 22)" />
@@ -359,18 +501,98 @@ export function createDashboardController(transport: DashboardTransport) {
           </div>
           <div class="quota-body">
             <div class="quota-card-head">
-              <div class="quota-group-name" title="${esc(group.label)}">${esc(group.label)} ${weeklyBadge}</div>
+              <div class="quota-group-name" title="${esc(group.label)}">${esc(group.label)} ${weeklyBadge} ${etaBadge}</div>
             </div>
             <div class="quota-card-meta">
               <span>${esc(resetText)}</span>
               <button type="button" class="btn btn-ghost" data-action="toggle-group" data-group="${esc(group.key)}" aria-expanded="${isExpanded}">
-                ${group.models.length} 个模型 ${isExpanded ? '▴' : '▾'}
+                ${group.models.length} ${esc(t(loc, 'modelsCountUnit'))} ${isExpanded ? '▴' : '▾'}
               </button>
             </div>
           </div>
         </div>
         ${chips}
       </article>
+    `;
+  }
+
+  function renderQuotaTimeline(seriesList: QuotaTimelineSeries[], loc: ResolvedLocale): string {
+    const valid = seriesList.filter((s) => s.points.length >= 2);
+    if (valid.length === 0) return '';
+    let minT = Infinity;
+    let maxT = -Infinity;
+    for (const s of valid) {
+      for (const p of s.points) {
+        if (p.tsMs < minT) minT = p.tsMs;
+        if (p.tsMs > maxT) maxT = p.tsMs;
+      }
+    }
+    if (!Number.isFinite(minT) || !Number.isFinite(maxT) || maxT <= minT) return '';
+
+    const W = 680;
+    const H = 112;
+    const padL = 28;
+    const padR = 8;
+    const padT = 8;
+    const padB = 18;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const xOf = (ts: number) => padL + ((ts - minT) / (maxT - minT)) * plotW;
+    const yOf = (pct: number) => padT + (1 - Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+    const colors = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6'];
+    const resetXs = new Set<number>();
+    const pathsHtml = valid
+      .map((s, idx) => {
+        const col = colors[idx % colors.length];
+        const coords: string[] = [];
+        for (let i = 0; i < s.points.length; i++) {
+          const p = s.points[i];
+          const x = xOf(p.tsMs);
+          const y = yOf(p.remainingPercent);
+          if (i === 0) {
+            coords.push(`M ${x.toFixed(1)},${y.toFixed(1)}`);
+          } else {
+            const prevY = yOf(s.points[i - 1].remainingPercent);
+            coords.push(`H ${x.toFixed(1)} V ${y.toFixed(1)}`);
+            if (p.isReset && prevY !== y) resetXs.add(Math.round(x));
+          }
+        }
+        return `<path d="${coords.join(' ')}" fill="none" stroke="${col}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
+      })
+      .join('');
+
+    const resetLines = Array.from(resetXs)
+      .map(
+        (rx) =>
+          `<line x1="${rx}" y1="${padT}" x2="${rx}" y2="${padT + plotH}" stroke="var(--success-color)" stroke-width="1" stroke-dasharray="3 3" opacity="0.65"/>`,
+      )
+      .join('');
+
+    const legendItems = valid
+      .map((s, idx) => {
+        const col = colors[idx % colors.length];
+        return `<span class="timeline-legend-item"><i class="dot" style="background:${col}"></i><span>${esc(s.groupLabel)}</span></span>`;
+      })
+      .join('');
+
+    return `
+      <div class="timeline-box" aria-label="${loc === 'en' ? 'Quota History Timeline' : '剩余额度走势'}">
+        <svg class="timeline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+          <line x1="${padL}" y1="${yOf(100).toFixed(1)}" x2="${W - padR}" y2="${yOf(100).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3"/>
+          <line x1="${padL}" y1="${yOf(50).toFixed(1)}" x2="${W - padR}" y2="${yOf(50).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3"/>
+          <line x1="${padL}" y1="${yOf(0).toFixed(1)}" x2="${W - padR}" y2="${yOf(0).toFixed(1)}" stroke="var(--border-subtle)"/>
+          <text x="2" y="${(yOf(100) + 4).toFixed(1)}" font-size="9.5" fill="var(--text-muted)">100%</text>
+          <text x="8" y="${(yOf(50) + 4).toFixed(1)}" font-size="9.5" fill="var(--text-muted)">50%</text>
+          <text x="14" y="${(yOf(0) + 2).toFixed(1)}" font-size="9.5" fill="var(--text-muted)">0%</text>
+          ${resetLines}
+          ${pathsHtml}
+        </svg>
+        <div class="timeline-legend">
+          <div class="timeline-legend-left">${legendItems}</div>
+          <span>${fmtShortDateTime(minT)} → ${fmtShortDateTime(maxT)}</span>
+        </div>
+      </div>
     `;
   }
 
@@ -461,7 +683,7 @@ export function createDashboardController(transport: DashboardTransport) {
     `;
   }
 
-  function renderHeatmap(buckets: HeatmapBucket[], inRangeKeys: Set<string>): string {
+  function renderHeatmap(buckets: HeatmapBucket[], inRangeKeys: Set<string>, loc: ResolvedLocale): string {
     if (!buckets || buckets.length === 0) {
       return '';
     }
@@ -499,7 +721,7 @@ export function createDashboardController(transport: DashboardTransport) {
       const lvl = levelFor(v);
       const isSelected = state.selectedDayKey === b.dateKey ? '1' : '0';
       const clickable = inRangeKeys.has(b.dateKey);
-      const tip = `${b.dateKey} | Token: ${fmtTokens(b.totalTokens)} | 请求: ${b.requestCount} 次 | API: ${b.apiEquivalentUsd > 0 ? `$${b.apiEquivalentUsd.toFixed(2)}` : '$0.00'}`;
+      const tip = `${b.dateKey} | Token: ${fmtTokens(b.totalTokens)} | ${t(loc, 'colReq')}: ${b.requestCount} | API: ${b.apiEquivalentUsd > 0 ? `$${b.apiEquivalentUsd.toFixed(2)}` : '$0.00'}`;
       cellsHtml.push(
         `<button type="button" class="heat-cell" data-level="${lvl}" data-selected="${isSelected}" ${clickable ? `data-action="select-day" data-day="${esc(b.dateKey)}"` : 'disabled'} title="${esc(tip)}" aria-label="${esc(tip)}"></button>`,
       );
@@ -510,29 +732,29 @@ export function createDashboardController(transport: DashboardTransport) {
     const axisLabels = Array.from(new Set(axisIndices.map((idx) => buckets[idx]?.dateKey.slice(5).replace('-', '/') ?? ''))).filter(Boolean);
 
     return `
-      <section class="section-card" aria-label="用量热力图">
+      <section class="section-card" aria-label="${esc(t(loc, 'heatmapTitle'))}">
         <div class="card-head">
           <div class="card-title">
-            <span>用量热力图</span>
-            <span class="card-sub">近 32 周 / 活跃 ${activeDays} 天</span>
+            <span>${esc(t(loc, 'heatmapTitle'))}</span>
+            <span class="card-sub">${esc(t(loc, 'heatmapSubPrefix'))} ${activeDays} ${esc(t(loc, 'dayUnit'))}</span>
           </div>
-          <div class="pill-group" role="tablist" aria-label="热力图维度">
-            <button type="button" class="pill-btn" role="tab" data-action="heat-metric" data-metric="tokens" aria-selected="${state.heatmapMetric === 'tokens'}">Token</button>
-            <button type="button" class="pill-btn" role="tab" data-action="heat-metric" data-metric="requests" aria-selected="${state.heatmapMetric === 'requests'}">请求</button>
-            <button type="button" class="pill-btn" role="tab" data-action="heat-metric" data-metric="usd" aria-selected="${state.heatmapMetric === 'usd'}">费用</button>
+          <div class="pill-group" role="tablist" aria-label="${esc(t(loc, 'heatmapTitle'))}">
+            <button type="button" class="pill-btn" role="tab" data-action="heat-metric" data-metric="tokens" aria-selected="${state.heatmapMetric === 'tokens'}">${esc(t(loc, 'metricTokens'))}</button>
+            <button type="button" class="pill-btn" role="tab" data-action="heat-metric" data-metric="requests" aria-selected="${state.heatmapMetric === 'requests'}">${esc(t(loc, 'metricRequests'))}</button>
+            <button type="button" class="pill-btn" role="tab" data-action="heat-metric" data-metric="usd" aria-selected="${state.heatmapMetric === 'usd'}">${esc(t(loc, 'metricUsd'))}</button>
           </div>
         </div>
         <div class="heatmap-grid">${cellsHtml.join('')}</div>
         <div class="heatmap-axis">
           <div class="heatmap-ticks">${axisLabels.map((lbl) => `<span>${esc(lbl)}</span>`).join('')}</div>
           <div class="heatmap-legend">
-            <span>少</span>
+            <span>${esc(t(loc, 'less'))}</span>
             <i class="legend-sq" style="background:var(--heat-0)"></i>
             <i class="legend-sq" style="background:var(--heat-1)"></i>
             <i class="legend-sq" style="background:var(--heat-2)"></i>
             <i class="legend-sq" style="background:var(--heat-3)"></i>
             <i class="legend-sq" style="background:var(--heat-4)"></i>
-            <span>多</span>
+            <span>${esc(t(loc, 'more'))}</span>
           </div>
         </div>
       </section>
@@ -544,11 +766,12 @@ export function createDashboardController(transport: DashboardTransport) {
     if (!root) return;
 
     const payload = state.payload;
+    const loc = resolveLocale(payload?.preferences.locale);
     if (!payload) {
       root.innerHTML = `
         <div class="section-card">
-          <div class="empty-note">${state.localError ? esc(state.localError) : '正在读取 Antigravity 额度与本机用量…'}</div>
-          ${state.localError ? `<button type="button" class="btn" data-action="refresh">重试</button>` : ''}
+          <div class="empty-note">${state.localError ? esc(state.localError) : esc(t(loc, 'loadingBanner'))}</div>
+          ${state.localError ? `<button type="button" class="btn" data-action="refresh">${esc(t(loc, 'retry'))}</button>` : ''}
         </div>
       `;
       return;
@@ -557,26 +780,26 @@ export function createDashboardController(transport: DashboardTransport) {
     const { quota, quotaDeltas, localUsage, generatedAtMs } = payload;
     const acctHtml = quota.account
       ? `<span class="plan-badge">${esc(quota.account.planName || quota.account.tierName || 'Pro')}</span><span class="account-email" title="${esc(quota.account.email)}">${esc(quota.account.email)}</span>`
-      : `<span class="plan-badge">未登录</span>`;
+      : `<span class="plan-badge">${esc(t(loc, 'notSignedIn'))}</span>`;
 
     let statusChipClass = 'status-chip';
-    let statusChipText = `${fmtClock(quota.lastSuccessAtMs ?? quota.fetchedAtMs)} 更新`;
+    let statusChipText = `${fmtClock(quota.lastSuccessAtMs ?? quota.fetchedAtMs)} ${t(loc, 'updatedSuffix')}`;
     if (quota.status === 'stale') {
       statusChipClass = 'status-chip stale';
-      statusChipText = `数据已过期 / ${fmtClock(quota.lastSuccessAtMs)}`;
+      statusChipText = `${t(loc, 'stalePrefix')} / ${fmtClock(quota.lastSuccessAtMs)}`;
     } else if (quota.status === 'unavailable') {
       statusChipClass = 'status-chip error';
-      statusChipText = '额度不可用';
+      statusChipText = t(loc, 'quotaUnavailable');
     }
 
     const banners: string[] = [];
     if (quota.status === 'stale') {
       banners.push(
-        `<div class="banner stale" role="status"><strong>数据已过期</strong><span>${esc(quota.errorMessage ?? '刷新失败')}，当前保留同一账号上次成功于 ${fmtClock(quota.lastSuccessAtMs)} 的额度快照。</span></div>`,
+        `<div class="banner stale" role="status"><strong>${esc(t(loc, 'stalePrefix'))}</strong><span>${esc(quota.errorMessage ?? '')} (${fmtClock(quota.lastSuccessAtMs)})</span></div>`,
       );
     } else if (quota.status === 'unavailable') {
       banners.push(
-        `<div class="banner error" role="alert"><strong>额度不可用</strong><span>${esc(quota.errorMessage ?? '无法读取官方额度')}</span><span>${esc(quota.guidance ?? '请前往 Settings → Models 查看。')}</span></div>`,
+        `<div class="banner error" role="alert"><strong>${esc(t(loc, 'quotaUnavailable'))}</strong><span>${esc(quota.errorMessage ?? '')}</span><span>${esc(quota.guidance ?? 'Settings → Models')}</span></div>`,
       );
     }
     if (state.localError) {
@@ -584,26 +807,26 @@ export function createDashboardController(transport: DashboardTransport) {
     }
 
     const tabsHtml = ([
-      ['overview', '概览'],
-      ['details', '明细与采样'],
-      ['settings', '基准与设置'],
+      ['overview', t(loc, 'tabOverview')],
+      ['details', t(loc, 'tabDetails')],
+      ['settings', t(loc, 'tabSettings')],
     ] as Array<[DashboardTab, string]>)
       .map(
         ([tabId, label]) =>
-          `<button type="button" class="nav-pill" role="tab" data-action="tab" data-tab="${tabId}" aria-selected="${state.activeTab === tabId}">${label}</button>`,
+          `<button type="button" class="nav-pill" role="tab" data-action="tab" data-tab="${tabId}" aria-selected="${state.activeTab === tabId}">${esc(label)}</button>`,
       )
       .join('');
 
     const presetPillsHtml = ([
-      ['10m', '10 分钟'],
-      ['today', '今日'],
-      ['week', '本周'],
-      ['30d', '近 30 天'],
-      ['custom', '自选'],
+      ['10m', t(loc, 'preset10m')],
+      ['today', t(loc, 'presetToday')],
+      ['week', t(loc, 'presetWeek')],
+      ['30d', t(loc, 'preset30d')],
+      ['custom', t(loc, 'presetCustom')],
     ] as Array<[RangePreset, string]>)
       .map(
         ([p, label]) =>
-          `<button type="button" class="pill-btn" role="tab" data-action="preset" data-preset="${p}" aria-selected="${state.preset === p}">${label}</button>`,
+          `<button type="button" class="pill-btn" role="tab" data-action="preset" data-preset="${p}" aria-selected="${state.preset === p}">${esc(label)}</button>`,
       )
       .join('');
 
@@ -663,21 +886,22 @@ export function createDashboardController(transport: DashboardTransport) {
 
     const estValueLabel = fmtEstimatePct(est);
     const estTag = est.isIncomplete
-      ? `<span class="badge-soft badge-warn" title="未计入模型: ${esc(est.unbenchmarkedModels.join(', '))}">部分</span>`
+      ? `<span class="badge-soft badge-warn" title="${esc(est.unbenchmarkedModels.join(', '))}">${esc(t(loc, 'partialTag'))}</span>`
       : est.isIndirect
-        ? '<span class="badge-soft badge-neutral">间接</span>'
+        ? `<span class="badge-soft badge-neutral">${esc(t(loc, 'indirectTag'))}</span>`
         : '';
-    const winTag = selectedDay ? `${windowShortName(est.windowKind)} / ${selectedDay.dateKey.slice(5)}` : windowShortName(est.windowKind);
-    const unbenchTip = est.unbenchmarkedModels.length > 0 ? ` / 未计入: ${est.unbenchmarkedModels.join(', ')}` : '';
-    const estSub1 = `${secondaryLabel}窗口 ${fmtEstimatePct(secondaryEst)} / ${planDisplayName(est.planKey)}`;
+    const winTag = selectedDay ? `${windowShortName(est.windowKind, loc)} / ${selectedDay.dateKey.slice(5)}` : windowShortName(est.windowKind, loc);
+    const unbenchTip = est.unbenchmarkedModels.length > 0 ? ` / ${est.unbenchmarkedModels.join(', ')}` : '';
+    const estSub1 = `${secondaryLabel === '5h' ? '5h' : t(loc, 'winWeekly')} ${fmtEstimatePct(secondaryEst)} / ${planDisplayName(est.planKey)}`;
+    const activeCalFactor = est.windowKind === 'weekly' ? (payload.calibration?.factorWeekly ?? 1) : (payload.calibration?.factor5h ?? 1);
     const calSuffix =
-      est.windowKind === '5h' && payload.calibration && Math.abs(payload.calibration.factor5h - 1) >= 0.02
-        ? ` / 校准 ×${payload.calibration.factor5h.toFixed(2)}`
+      payload.calibration && Math.abs(activeCalFactor - 1) >= 0.02
+        ? ` / ${loc === 'en' ? 'Cal' : '校准'} ×${activeCalFactor.toFixed(2)}`
         : '';
     const estSub2 =
       est.unbenchmarkedModels.length > 0
-        ? `未计入: ${est.unbenchmarkedModels.join(', ')}`
-        : `${est.isIndirect ? '基于 API 等值推算' : 'ModelDial API 等值基准'}${calSuffix}`;
+        ? `${loc === 'en' ? 'Unbenchmarked' : '未计入'}: ${est.unbenchmarkedModels.join(', ')}`
+        : `${est.isIndirect ? (loc === 'en' ? 'Indirect API pool est.' : '基于 API 等值推算') : (loc === 'en' ? 'ModelDial API benchmark' : 'ModelDial API 等值基准')}${calSuffix}`;
 
     const avgUsdPerReq =
       activeUsd !== null && activeRequests > 0
@@ -689,10 +913,10 @@ export function createDashboardController(transport: DashboardTransport) {
 
     const spark = localUsage.sparkline ?? [];
     const kpiGridHtml = `
-      <section class="kpi-grid" aria-label="核心指标">
+      <section class="kpi-grid" aria-label="${esc(t(loc, 'kpiLocalEst'))}">
         <article class="kpi-card">
           <div class="kpi-top">
-            <span class="kpi-title"><span>本机估算 (${esc(winTag)})</span>${estTag}</span>
+            <span class="kpi-title"><span>${esc(t(loc, 'kpiLocalEst'))} (${esc(winTag)})</span>${estTag}</span>
             <span class="kpi-icon-badge" aria-hidden="true">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v4l2.5 1.5"/><circle cx="8" cy="8" r="6"/></svg>
             </span>
@@ -707,30 +931,30 @@ export function createDashboardController(transport: DashboardTransport) {
 
         <article class="kpi-card">
           <div class="kpi-top">
-            <span class="kpi-title">累计 Token${selectedDay ? ` (${esc(selectedDay.dateKey.slice(5))})` : ''}</span>
+            <span class="kpi-title">${esc(t(loc, 'kpiTotalTokens'))}${selectedDay ? ` (${esc(selectedDay.dateKey.slice(5))})` : ''}</span>
             <span class="kpi-icon-badge" aria-hidden="true">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5 8 2l6 3.5L8 9 2 5.5Z"/><path d="m2 8.5 6 3.5 6-3.5"/><path d="m2 11.5 6 3 6-3"/></svg>
             </span>
           </div>
           <div class="kpi-hero">${esc(totalTokensLabel)}</div>
           <div class="kpi-sub-stack">
-            <span class="kpi-sub-line">${fmtTokens(activeInput)} 非缓存输入 / ${fmtTokens(activeOutput)} 输出</span>
-            <span class="kpi-sub-line">${cacheRate ? `缓存命中 <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache)})` : `${activeRequests} 次请求`}</span>
+            <span class="kpi-sub-line">${fmtTokens(activeInput)} ${loc === 'en' ? 'in' : '非缓存输入'} / ${fmtTokens(activeOutput)} ${loc === 'en' ? 'out' : '输出'}</span>
+            <span class="kpi-sub-line">${cacheRate ? `${t(loc, 'cacheHit')} <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache)})` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
           </div>
           ${renderSparkline(spark, (p) => p.totalTokens, 'tok')}
         </article>
 
         <article class="kpi-card">
           <div class="kpi-top">
-            <span class="kpi-title">API 等值费用</span>
+            <span class="kpi-title">${esc(t(loc, 'kpiApiUsd'))}</span>
             <span class="kpi-icon-badge" aria-hidden="true">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="11" height="9" rx="1.8"/><path d="M5.5 7h5M5.5 9.5h3"/></svg>
             </span>
           </div>
           <div class="kpi-hero">${esc(fmtUsd(activeUsd, activeUsdStatus))}</div>
           <div class="kpi-sub-stack">
-            <span class="kpi-sub-line">${avgUsdPerReq !== null ? `单次均价 $${avgUsdPerReq.toFixed(3)}` : `区间请求 ${activeRequests} 次`}</span>
-            <span class="kpi-sub-line">已定价 ${pricedReqCount} / ${activeRequests} 次请求</span>
+            <span class="kpi-sub-line">${avgUsdPerReq !== null ? `${t(loc, 'avgPerReq')} $${avgUsdPerReq.toFixed(3)}` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
+            <span class="kpi-sub-line">${t(loc, 'pricedPrefix')} ${pricedReqCount} / ${activeRequests} ${loc === 'en' ? 'reqs' : '次请求'}</span>
           </div>
           ${renderSparkline(spark, (p) => p.apiEquivalentUsd, 'usd')}
         </article>
@@ -738,7 +962,7 @@ export function createDashboardController(transport: DashboardTransport) {
     `;
 
     const inRangeDayKeys = new Set(localUsage.dailyBuckets.map((b) => b.dateKey));
-    const heatmapHtml = renderHeatmap(localUsage.heatmapBuckets ?? [], inRangeDayKeys);
+    const heatmapHtml = renderHeatmap(localUsage.heatmapBuckets ?? [], inRangeDayKeys, loc);
 
     const inPct = activeTotal > 0 ? Math.round((activeInput / activeTotal) * 100) : 0;
     const cachePct = activeTotal > 0 ? Math.round((activeCache / activeTotal) * 100) : 0;
@@ -795,12 +1019,12 @@ export function createDashboardController(transport: DashboardTransport) {
         ? `<div class="table-wrap"><table class="model-table">
             <thead>
               <tr>
-                <th>模型</th>
-                <th>请求</th>
-                <th>非缓存输入 / 缓存读取</th>
-                <th>输出</th>
-                <th>总计</th>
-                <th>API 等值</th>
+                <th>${esc(t(loc, 'colModel'))}</th>
+                <th>${esc(t(loc, 'colReq'))}</th>
+                <th>${esc(t(loc, 'colInCache'))}</th>
+                <th>${esc(t(loc, 'colOut'))}</th>
+                <th>${esc(t(loc, 'colTotal'))}</th>
+                <th>${esc(t(loc, 'colApi'))}</th>
               </tr>
             </thead>
             <tbody>
@@ -813,51 +1037,60 @@ export function createDashboardController(transport: DashboardTransport) {
                     <td>${fmtTokens(m.inputTokens)} / ${fmtTokens(m.cacheReadTokens)}${m.cacheHitPercent !== null ? ` (${m.cacheHitPercent}%)` : ''}</td>
                     <td>${fmtTokens(m.outputTokens)}</td>
                     <td><div class="tbl-share-cell"><span>${fmtTokens(m.totalTokens)}</span><span class="tbl-mini-bar" aria-hidden="true"><span class="tbl-mini-fill" style="width:${shareW}%"></span></span></div></td>
-                    <td>${m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null ? fmtUsd(m.apiEquivalentUsd, 'ok') : '未计价'}</td>
+                    <td>${m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null ? fmtUsd(m.apiEquivalentUsd, 'ok') : (loc === 'en' ? 'Unpriced' : '未计价')}</td>
                   </tr>`;
                 })
                 .join('')}
             </tbody>
           </table></div>`
-        : '<div class="empty-note">当前时间段暂无模型调用记录</div>';
+        : `<div class="empty-note">${loc === 'en' ? 'No model usage recorded in this range.' : '当前时间段暂无模型调用记录'}</div>`;
 
     const topConversations = localUsage.topConversations ?? [];
+    const canJump = Boolean(transport.navigateConversation);
     const fullConvTableHtml =
       topConversations.length > 0
         ? `<div class="table-wrap"><table class="model-table">
             <thead>
               <tr>
-                <th>会话 ID</th>
-                <th>最近活跃</th>
-                <th>请求</th>
+                <th>${esc(t(loc, 'colConv'))}</th>
+                <th>${esc(t(loc, 'colLastActive'))}</th>
+                <th>${esc(t(loc, 'colReq'))}</th>
                 <th>Token</th>
-                <th>5h 窗口估算</th>
-                <th>周额度估算</th>
-                <th>API 等值</th>
+                <th>${esc(t(loc, 'colEst5h'))}</th>
+                <th>${esc(t(loc, 'colEstWeekly'))}</th>
+                <th>${esc(t(loc, 'colApi'))}</th>
               </tr>
             </thead>
             <tbody>
               ${topConversations
-                .map(
-                  (c) => `<tr>
-                    <td title="${esc(c.conversationId)}">${esc(c.conversationId.slice(0, 10))}</td>
+                .map((c) => {
+                  const label = c.title || c.conversationId.slice(0, 10);
+                  const tip = c.title ? `${c.title}\n${c.conversationId}` : c.conversationId;
+                  const titleCell = canJump
+                    ? `<button type="button" class="conv-link-btn" data-action="open-conv" data-conv="${esc(c.conversationId)}" title="${esc(`${t(loc, 'openInChatTitle')} | ${tip}`)}">${esc(label)}</button>`
+                    : `<span class="conv-title-text" title="${esc(tip)}">${esc(label)}</span>`;
+                  return `<tr>
+                    <td>${titleCell}</td>
                     <td class="cell-muted">${fmtShortDateTime(c.lastActivityMs)}</td>
                     <td>${c.requestCount}</td>
                     <td>${fmtTokens(c.totalTokens)}</td>
                     <td>${esc(fmtEstimatePct(c.estimate5h))}</td>
                     <td>${esc(fmtEstimatePct(c.estimateWeekly))}</td>
                     <td>${esc(fmtUsd(c.apiEquivalentUsd, c.apiEquivalentStatus))}</td>
-                  </tr>`,
-                )
+                  </tr>`;
+                })
                 .join('')}
             </tbody>
           </table></div>`
-        : '<div class="empty-note">当前时间段暂无会话记录</div>';
+        : `<div class="empty-note">${loc === 'en' ? 'No conversations recorded in this range.' : '当前时间段暂无会话记录'}</div>`;
 
+    const burns = payload.quotaBurns ?? {};
     const quotaCardsHtml =
       quota.groups.length > 0
-        ? `<div class="quota-list">${quota.groups.map((g) => renderQuotaCard(g, generatedAtMs)).join('')}</div>`
-        : '<div class="empty-note">暂无官方额度分组数据</div>';
+        ? `<div class="quota-list">${quota.groups.map((g) => renderQuotaCard(g, generatedAtMs, loc, burns[g.key])).join('')}</div>`
+        : `<div class="empty-note">${loc === 'en' ? 'No live quota groups available.' : '暂无官方额度分组数据'}</div>`;
+
+    const timelineHtml = renderQuotaTimeline(payload.quotaTimeline ?? [], loc);
 
     const activePlanKey = payload.preferences.planKey ?? payload.detectedPlanKey;
     const activeBenchmarks = payload.modelDial.entries.filter((e) => e.planKey === activePlanKey);
@@ -866,11 +1099,11 @@ export function createDashboardController(transport: DashboardTransport) {
         ? `<div class="table-wrap"><table class="model-table">
             <thead>
               <tr>
-                <th>模型 (${esc(planDisplayName(activePlanKey))})</th>
-                <th>5h Token 基准</th>
-                <th>5h API 等值</th>
-                <th>周 Token 基准</th>
-                <th>周 API 等值</th>
+                <th>${esc(t(loc, 'colModel'))} (${esc(planDisplayName(activePlanKey))})</th>
+                <th>5h Token</th>
+                <th>5h API</th>
+                <th>${loc === 'en' ? 'Weekly Token' : '周 Token 基准'}</th>
+                <th>${loc === 'en' ? 'Weekly API' : '周 API 等值'}</th>
               </tr>
             </thead>
             <tbody>
@@ -887,28 +1120,64 @@ export function createDashboardController(transport: DashboardTransport) {
                 .join('')}
             </tbody>
           </table></div>`
-        : '<div class="empty-note">当前套餐暂无 ModelDial 对照基准</div>';
+        : `<div class="empty-note">${loc === 'en' ? 'No ModelDial benchmarks for this plan.' : '当前套餐暂无 ModelDial 对照基准'}</div>`;
 
     const cal = payload.calibration;
-    const calReady = Boolean(cal && cal.segmentCount >= 1 && cal.observedPp >= 15);
-    const calText =
-      cal && calReady
-        ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount} 段 / ${cal.observedPp} pp)`
-        : '采样积累中，满 15 pp 自动启用';
+    const cal5hReady = Boolean(cal && cal.segmentCount >= 2 && cal.observedPp >= 30);
+    const calWeeklyReady = Boolean(cal && (cal.weeklySegmentCount ?? 0) >= 1 && (cal.observedWeeklyPp ?? 0) >= 15);
+    const calReady = cal5hReady || calWeeklyReady;
+    const calText = calReady && cal
+      ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount}/${cal.observedPp}pp)${calWeeklyReady ? ` / ${loc === 'en' ? 'Wk' : '周'} ×${(cal.factorWeekly ?? 1).toFixed(3)}` : ''}`
+      : loc === 'en'
+        ? `Collecting (need 2 seg & 30pp; ${cal?.segmentCount ?? 0} seg / ${cal?.observedPp ?? 0}pp)`
+        : `采样积累中 (${cal?.segmentCount ?? 0}/2 段, ${cal?.observedPp ?? 0}/30 pp)`;
+    const calRecords = cal?.records ?? [];
+    const calDetailsTableHtml =
+      state.calDetailsOpen
+        ? `<div class="cal-log-wrap">${
+            calRecords.length > 0
+              ? `<div class="table-wrap"><table class="model-table">
+                  <thead>
+                    <tr>
+                      <th>${esc(t(loc, 'liveQuotaTitle'))}</th>
+                      <th>${esc(t(loc, 'colWindow'))}</th>
+                      <th>${esc(t(loc, 'colPredicted'))}</th>
+                      <th>${esc(t(loc, 'colObserved'))}</th>
+                      <th>${esc(t(loc, 'colRatio'))}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${calRecords
+                      .map(
+                        (r) => `<tr>
+                          <td>${esc(r.groupLabel)}</td>
+                          <td>${r.windowKind === 'weekly' ? (loc === 'en' ? 'Weekly' : '周') : '5h'}</td>
+                          <td>${r.predictedPp.toFixed(1)} pp</td>
+                          <td>${r.observedPp.toFixed(1)} pp</td>
+                          <td>×${r.ratio.toFixed(2)}</td>
+                        </tr>`,
+                      )
+                      .join('')}
+                  </tbody>
+                </table></div>`
+              : `<div class="empty-note">${loc === 'en' ? 'No clean calibration segments recorded yet.' : '暂未采集到可用于校准的干净分段'}</div>`
+          }</div>`
+        : '';
+
     const mdStateLabel =
       payload.modelDial.status === 'live'
-        ? '已同步'
+        ? loc === 'en' ? 'Live synced' : '已同步'
         : payload.modelDial.status === 'snapshot'
-          ? '内置快照'
+          ? loc === 'en' ? 'Built-in snapshot' : '内置快照'
           : payload.modelDial.status;
     const upd = payload.update;
     const updBadge = upd?.hasUpdate && upd.latestVersion
-      ? `<span class="badge-soft badge-warn">有新版本 v${esc(upd.latestVersion)}</span>`
+      ? `<span class="badge-soft badge-warn">${esc(t(loc, 'updAvailable'))} v${esc(upd.latestVersion)}</span>`
       : upd?.status === 'error'
-        ? '<span class="badge-soft badge-danger">检测失败</span>'
+        ? `<span class="badge-soft badge-danger">${esc(t(loc, 'updError'))}</span>`
         : upd?.status === 'up_to_date'
-          ? '<span class="badge-soft badge-success">已是最新</span>'
-          : '<span class="badge-soft badge-neutral">未检测</span>';
+          ? `<span class="badge-soft badge-success">${esc(t(loc, 'updUpToDate'))}</span>`
+          : `<span class="badge-soft badge-neutral">${esc(t(loc, 'updIdle'))}</span>`;
     const showUpdMsg = Boolean(
       upd?.message && (upd.status === 'error' || upd.hasUpdate || upd.status === 'updated'),
     );
@@ -919,17 +1188,17 @@ export function createDashboardController(transport: DashboardTransport) {
         ${kpiGridHtml}
         ${heatmapHtml}
         <div class="split-grid">
-          <section class="section-card" aria-label="模型剩余额度">
+          <section class="section-card" aria-label="${esc(t(loc, 'liveQuotaTitle'))}">
             <div class="card-head">
-              <h2 class="card-title">官方实时剩余额度</h2>
-              <button type="button" class="btn btn-ghost" data-action="tab" data-tab="details">采样变化 →</button>
+              <h2 class="card-title">${esc(t(loc, 'liveQuotaTitle'))}</h2>
+              <button type="button" class="btn btn-ghost" data-action="tab" data-tab="details">${esc(t(loc, 'samplingChangeLink'))}</button>
             </div>
             ${quotaCardsHtml}
           </section>
-          <section class="section-card" aria-label="模型消耗分布">
+          <section class="section-card" aria-label="${esc(t(loc, 'modelDistTitle'))}">
             <div class="card-head">
-              <h2 class="card-title">模型分布${selectedDay ? ` (${esc(selectedDay.dateKey.slice(5))})` : ''}</h2>
-              <button type="button" class="btn btn-ghost" data-action="tab" data-tab="details">会话与明细 →</button>
+              <h2 class="card-title">${esc(t(loc, 'modelDistTitle'))}${selectedDay ? ` (${esc(selectedDay.dateKey.slice(5))})` : ''}</h2>
+              <button type="button" class="btn btn-ghost" data-action="tab" data-tab="details">${esc(t(loc, 'modelsDetailsLink'))}</button>
             </div>
             ${compBarHtml}
             ${topModelsBarsHtml}
@@ -939,47 +1208,50 @@ export function createDashboardController(transport: DashboardTransport) {
       `;
     } else if (state.activeTab === 'details') {
       bodyHtml = `
-        <section class="section-card" aria-label="按模型用量明细">
+        <section class="section-card" aria-label="${esc(t(loc, 'modelDetailsTitle'))}">
           <div class="card-head">
-            <h2 class="card-title">模型用量明细</h2>
-            <span class="card-sub">共 ${localUsage.models.length} 个模型 / ${localUsage.totalRequests} 次请求</span>
+            <h2 class="card-title">${esc(t(loc, 'modelDetailsTitle'))}</h2>
+            <span class="card-sub">${localUsage.models.length} ${esc(t(loc, 'modelsCountUnit'))} / ${localUsage.totalRequests} ${esc(t(loc, 'requestsUnit'))}</span>
           </div>
           ${fullModelTableHtml}
         </section>
-        <section class="section-card" aria-label="高消耗会话排行">
+        <section class="section-card" aria-label="${esc(t(loc, 'convRankingTitle'))}">
           <div class="card-head">
-            <h2 class="card-title">会话消耗排行</h2>
-            <span class="card-sub">已合并子代理调用</span>
+            <h2 class="card-title">${esc(t(loc, 'convRankingTitle'))}</h2>
+            <span class="card-sub">${esc(t(loc, 'subagentsMerged'))}</span>
           </div>
           ${fullConvTableHtml}
         </section>
-        <section class="section-card" aria-label="账号采样变化与分段">
+        <section class="section-card" aria-label="${esc(t(loc, 'accountSamplesTitle'))}">
           <div class="card-head">
             <div class="card-title-group">
-              <h2 class="card-title">账号采样变化</h2>
-              <span class="card-sub">跨重置自动分段</span>
+              <h2 class="card-title">${esc(t(loc, 'accountSamplesTitle'))}</h2>
+              <span class="card-sub">${esc(t(loc, 'autoSegmented'))}</span>
             </div>
-            <button type="button" class="btn btn-ghost" data-action="tab" data-tab="settings">套餐与基准 →</button>
+            <button type="button" class="btn btn-ghost" data-action="tab" data-tab="settings">${esc(t(loc, 'benchmarksLink'))}</button>
           </div>
-          ${quotaDeltas.length > 0 ? `<div class="delta-list">${quotaDeltas.map(renderDeltaRow).join('')}</div>` : '<div class="empty-note">当前账号在该区间暂无采样变化记录</div>'}
+          ${timelineHtml}
+          ${quotaDeltas.length > 0 ? `<div class="delta-list">${quotaDeltas.map(renderDeltaRow).join('')}</div>` : `<div class="empty-note">${loc === 'en' ? 'No quota sampling deltas recorded in this range.' : '当前账号在该区间暂无采样变化记录'}</div>`}
         </section>
       `;
     } else {
+      const curLowThresh = payload.preferences.lowQuotaThreshold ?? 20;
+      const curLocale = payload.preferences.locale ?? 'auto';
       bodyHtml = `
         <div class="settings-grid">
-          <section class="section-card" aria-label="估算与显示偏好">
+          <section class="section-card" aria-label="${esc(t(loc, 'settingsPrefsTitle'))}">
             <div class="card-head">
-              <h2 class="card-title">估算与显示偏好</h2>
-              <span class="card-sub">修改后立即生效</span>
+              <h2 class="card-title">${esc(t(loc, 'settingsPrefsTitle'))}</h2>
+              <span class="card-sub">${esc(t(loc, 'settingsImmediate'))}</span>
             </div>
             <div class="setting-list">
               <div class="setting-row">
                 <div class="setting-info">
-                  <label class="setting-label" for="ui-plan-select">参考套餐</label>
-                  <span class="setting-desc">用于本机 5h 与周额度估算的对照基准</span>
+                  <label class="setting-label" for="ui-plan-select">${esc(t(loc, 'prefPlan'))}</label>
+                  <span class="setting-desc">${esc(t(loc, 'prefPlanDesc'))}</span>
                 </div>
                 <select id="ui-plan-select" class="field-input setting-control">
-                  <option value="auto" ${payload.preferences.planKey === null ? 'selected' : ''}>自动识别 (${esc(planDisplayName(payload.detectedPlanKey))})</option>
+                  <option value="auto" ${payload.preferences.planKey === null ? 'selected' : ''}>${loc === 'en' ? 'Auto' : '自动识别'} (${esc(planDisplayName(payload.detectedPlanKey))})</option>
                   <option value="pro" ${payload.preferences.planKey === 'pro' ? 'selected' : ''}>AI Pro ($19.99)</option>
                   <option value="ultra5x" ${payload.preferences.planKey === 'ultra5x' ? 'selected' : ''}>AI Ultra 5× ($99.99)</option>
                   <option value="ultra20x" ${payload.preferences.planKey === 'ultra20x' ? 'selected' : ''}>AI Ultra 20× ($199.99)</option>
@@ -987,88 +1259,127 @@ export function createDashboardController(transport: DashboardTransport) {
               </div>
               <div class="setting-row">
                 <div class="setting-info">
-                  <label class="setting-label" for="ui-win-select">面板主估算窗口</label>
-                  <span class="setting-desc">概览页首张核心指标卡优先展示的窗口</span>
+                  <label class="setting-label" for="ui-win-select">${esc(t(loc, 'prefWindow'))}</label>
+                  <span class="setting-desc">${esc(t(loc, 'prefWindowDesc'))}</span>
                 </div>
                 <select id="ui-win-select" class="field-input setting-control">
-                  <option value="5h" ${payload.preferences.windowKind === '5h' ? 'selected' : ''}>5 小时窗口</option>
-                  <option value="weekly" ${payload.preferences.windowKind === 'weekly' ? 'selected' : ''}>周参考窗口</option>
+                  <option value="5h" ${payload.preferences.windowKind === '5h' ? 'selected' : ''}>${esc(t(loc, 'win5h'))}</option>
+                  <option value="weekly" ${payload.preferences.windowKind === 'weekly' ? 'selected' : ''}>${esc(t(loc, 'winWeekly'))}</option>
                 </select>
               </div>
               <div class="setting-row">
                 <div class="setting-info">
-                  <label class="setting-label" for="ui-inline-mode-select">会话与单轮显示模式</label>
-                  <span class="setting-desc">控制聊天顶部徽章与回复底栏的内联展示</span>
+                  <label class="setting-label" for="ui-inline-mode-select">${esc(t(loc, 'prefInlineMode'))}</label>
+                  <span class="setting-desc">${esc(t(loc, 'prefInlineModeDesc'))}</span>
                 </div>
                 <select id="ui-inline-mode-select" class="field-input setting-control">
-                  <option value="both" ${(payload.preferences.inlineDisplayMode ?? 'both') === 'both' ? 'selected' : ''}>同时显示 (5h / 周)</option>
-                  <option value="5h" ${payload.preferences.inlineDisplayMode === '5h' ? 'selected' : ''}>仅显示 5h 窗口</option>
-                  <option value="weekly" ${payload.preferences.inlineDisplayMode === 'weekly' ? 'selected' : ''}>仅显示周额度</option>
+                  <option value="both" ${(payload.preferences.inlineDisplayMode ?? 'both') === 'both' ? 'selected' : ''}>${esc(t(loc, 'bothMode'))} (5h / ${loc === 'en' ? 'Wk' : '周'})</option>
+                  <option value="5h" ${payload.preferences.inlineDisplayMode === '5h' ? 'selected' : ''}>5h</option>
+                  <option value="weekly" ${payload.preferences.inlineDisplayMode === 'weekly' ? 'selected' : ''}>${esc(t(loc, 'winWeekly'))}</option>
+                </select>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label class="setting-label" for="ui-low-threshold-select">${esc(t(loc, 'prefLowThreshold'))}</label>
+                  <span class="setting-desc">${esc(t(loc, 'prefLowThresholdDesc'))}</span>
+                </div>
+                <select id="ui-low-threshold-select" class="field-input setting-control">
+                  <option value="0" ${curLowThresh === 0 ? 'selected' : ''}>${esc(t(loc, 'thresholdOff'))}</option>
+                  <option value="10" ${curLowThresh === 10 ? 'selected' : ''}>≤ 10%</option>
+                  <option value="20" ${curLowThresh === 20 ? 'selected' : ''}>≤ 20%</option>
+                  <option value="30" ${curLowThresh === 30 ? 'selected' : ''}>≤ 30%</option>
+                </select>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label class="setting-label" for="ui-locale-select">${esc(t(loc, 'prefLocale'))}</label>
+                  <span class="setting-desc">${esc(t(loc, 'prefLocaleDesc'))}</span>
+                </div>
+                <select id="ui-locale-select" class="field-input setting-control">
+                  <option value="auto" ${curLocale === 'auto' ? 'selected' : ''}>${esc(t(loc, 'localeAuto'))}</option>
+                  <option value="zh" ${curLocale === 'zh' ? 'selected' : ''}>简体中文</option>
+                  <option value="en" ${curLocale === 'en' ? 'selected' : ''}>English</option>
                 </select>
               </div>
             </div>
-            <div class="privacy-note">本地仅读取对话数值计数与时间，不保存聊天正文、提示词或凭证。</div>
+            <div class="privacy-note">${esc(t(loc, 'privacyNote'))}</div>
           </section>
 
           <div class="settings-side">
-            <section class="section-card" aria-label="插件版本与更新">
+            <section class="section-card" aria-label="${esc(t(loc, 'updaterTitle'))}">
               <div class="card-head">
-                <h2 class="card-title">插件版本与更新</h2>
+                <h2 class="card-title">${esc(t(loc, 'updaterTitle'))}</h2>
                 ${updBadge}
               </div>
               <div class="status-kv-list">
                 <div class="status-kv-row">
-                  <span class="status-kv-key">版本</span>
-                  <span class="status-kv-val">v${esc(payload.pluginVersion)}${upd?.latestVersion ? ` / 最新 v${esc(upd.latestVersion)}` : ''}</span>
+                  <span class="status-kv-key">${esc(t(loc, 'versionLabel'))}</span>
+                  <span class="status-kv-val">v${esc(payload.pluginVersion)}${upd?.latestVersion ? ` / ${t(loc, 'latestPrefix')} v${esc(upd.latestVersion)}` : ''}</span>
                 </div>
                 <div class="status-kv-row">
-                  <span class="status-kv-key">上次检测</span>
+                  <span class="status-kv-key">${esc(t(loc, 'lastCheckLabel'))}</span>
                   <span class="status-kv-val">${esc(fmtIsoLocal(upd?.checkedAtIso))}</span>
                 </div>
               </div>
               ${showUpdMsg && upd?.message ? `<div class="card-sub">${esc(upd.message)}</div>` : ''}
               <div class="update-actions">
-                <button type="button" class="btn" data-action="check-update" ${state.loading ? 'disabled' : ''}>检查更新</button>
-                ${upd?.hasUpdate && upd.latestVersion ? `<button type="button" class="btn btn-primary" data-action="apply-update" ${state.loading ? 'disabled' : ''}>一键更新到 v${esc(upd.latestVersion)}</button>` : ''}
-                <a class="btn btn-ghost" href="${esc(upd?.releaseUrl ?? 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases')}" target="_blank" rel="noreferrer">Release 页面</a>
+                <button type="button" class="btn" data-action="check-update" ${state.loading ? 'disabled' : ''}>${esc(t(loc, 'checkUpdate'))}</button>
+                ${upd?.hasUpdate && upd.latestVersion ? `<button type="button" class="btn btn-primary" data-action="apply-update" ${state.loading ? 'disabled' : ''}>${esc(t(loc, 'applyUpdatePrefix'))} v${esc(upd.latestVersion)}</button>` : ''}
+                <a class="btn btn-ghost" href="${esc(upd?.releaseUrl ?? 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases')}" target="_blank" rel="noreferrer">${esc(t(loc, 'releasePage'))}</a>
               </div>
             </section>
 
-            <section class="section-card" aria-label="运行状态与自校准">
+            <section class="section-card" aria-label="${esc(t(loc, 'runtimeTitle'))}">
               <div class="card-head">
-                <h2 class="card-title">运行状态与自校准</h2>
+                <h2 class="card-title">${esc(t(loc, 'runtimeTitle'))}</h2>
               </div>
               <div class="status-kv-list">
                 <div class="status-kv-row">
-                  <span class="status-kv-key">自校准引擎</span>
+                  <span class="status-kv-key">${esc(t(loc, 'calEngineLabel'))}</span>
                   <span class="status-kv-val"><i class="status-dot ${calReady ? 'ok' : 'neutral'}"></i><span>${esc(calText)}</span></span>
                 </div>
                 <div class="status-kv-row">
-                  <span class="status-kv-key">ModelDial 基准</span>
+                  <span class="status-kv-key">${esc(t(loc, 'modelDialLabel'))}</span>
                   <span class="status-kv-val"><i class="status-dot ${payload.modelDial.status === 'live' ? 'ok' : 'neutral'}"></i><span>${esc(mdStateLabel)}</span></span>
                 </div>
                 ${
                   payload.cdpAttached !== undefined
                     ? `<div class="status-kv-row">
-                        <span class="status-kv-key">聊天页注入 (CDP)</span>
-                        <span class="status-kv-val"><i class="status-dot ${payload.cdpAttached ? 'ok' : 'warn'}"></i><span>${payload.cdpAttached ? '已连接' : '未检测到调试端口'}</span></span>
+                        <span class="status-kv-key">${esc(t(loc, 'cdpLabel'))}</span>
+                        <span class="status-kv-val"><i class="status-dot ${payload.cdpAttached ? 'ok' : 'warn'}"></i><span>${esc(payload.cdpAttached ? t(loc, 'cdpConnected') : t(loc, 'cdpDisconnected'))}</span></span>
                       </div>`
                     : ''
                 }
               </div>
+              ${
+                payload.cdpAttached === false
+                  ? `<div class="cdp-guide-box">
+                      <span>${esc(t(loc, 'cdpGuideTip'))}</span>
+                      <div class="cdp-code-row">
+                        <code>--remote-debugging-port=0</code>
+                        <button type="button" class="btn" data-action="copy-cdp-flag">${esc(t(loc, state.copiedCdpFlag ? 'copiedArg' : 'copyArg'))}</button>
+                      </div>
+                    </div>`
+                  : ''
+              }
+              <div class="cal-actions">
+                <button type="button" class="btn" data-action="toggle-cal-details" aria-expanded="${state.calDetailsOpen}">${esc(t(loc, 'calDetailsToggle'))} ${state.calDetailsOpen ? '▴' : '▾'}</button>
+                ${transport.resetCalibration ? `<button type="button" class="btn" data-action="reset-cal" ${state.loading ? 'disabled' : ''}>${esc(t(loc, 'calResetBtn'))}</button>` : ''}
+              </div>
+              ${calDetailsTableHtml}
             </section>
           </div>
         </div>
 
-        <section class="section-card" aria-label="ModelDial 套餐基准">
+        <section class="section-card" aria-label="${esc(t(loc, 'benchmarksTitle'))}">
           <div class="card-head">
             <div class="card-title-group">
-              <h2 class="card-title">ModelDial 套餐基准</h2>
+              <h2 class="card-title">${esc(t(loc, 'benchmarksTitle'))}</h2>
               <span class="plan-badge">${esc(planDisplayName(activePlanKey))}</span>
             </div>
             <div class="card-head-actions">
-              <span class="card-sub">更新于 ${esc(fmtIsoLocal(payload.modelDial.lastSuccessAtIso))}</span>
-              <button type="button" class="btn" data-action="sync-modeldial" ${state.loading ? 'disabled' : ''}>同步基准</button>
+              <span class="card-sub">${esc(t(loc, 'updatedAtPrefix'))} ${esc(fmtIsoLocal(payload.modelDial.lastSuccessAtIso))}</span>
+              <button type="button" class="btn" data-action="sync-modeldial" ${state.loading ? 'disabled' : ''}>${esc(t(loc, 'syncBenchmarks'))}</button>
             </div>
           </div>
           ${benchmarkTableHtml}
@@ -1077,14 +1388,14 @@ export function createDashboardController(transport: DashboardTransport) {
     }
 
     const clearDayPillHtml = selectedDay
-      ? `<button type="button" class="day-filter-chip" data-action="clear-day" title="点击清除单日筛选">已筛选 ${esc(selectedDay.dateKey.slice(5))} ×</button>`
+      ? `<button type="button" class="day-filter-chip" data-action="clear-day" title="${esc(t(loc, 'clearDayTitle'))}">${esc(t(loc, 'filteredDayPrefix'))} ${esc(selectedDay.dateKey.slice(5))} ×</button>`
       : '';
 
     const filterSectionHtml =
       state.activeTab !== 'settings'
         ? `<div class="filter-bar">
             <div class="filter-left">
-              <div class="pill-group" role="tablist" aria-label="统计周期">${presetPillsHtml}</div>
+              <div class="pill-group" role="tablist" data-role="preset-tabs" aria-label="Range presets">${presetPillsHtml}</div>
               <div class="account-chip">${acctHtml}</div>
               ${clearDayPillHtml}
             </div>
@@ -1096,6 +1407,14 @@ export function createDashboardController(transport: DashboardTransport) {
           ${customRangeHtml}`
         : '';
 
+    const exportMenuHtml = state.exportOpen
+      ? `<div class="export-menu" role="menu">
+          <button type="button" class="export-item" role="menuitem" data-action="export-fmt" data-fmt="md">${esc(t(loc, 'exportMd'))}</button>
+          <button type="button" class="export-item" role="menuitem" data-action="export-fmt" data-fmt="csv">${esc(t(loc, 'exportCsv'))}</button>
+          <button type="button" class="export-item" role="menuitem" data-action="export-fmt" data-fmt="json">${esc(t(loc, 'exportJson'))}</button>
+        </div>`
+      : '';
+
     root.innerHTML = `
       <header class="pt-header">
         <div class="pt-brand">
@@ -1103,11 +1422,15 @@ export function createDashboardController(transport: DashboardTransport) {
             <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 -960 960 960" fill="currentColor"><path d="M170-170v-300h60v300h-60Zm280 0v-620h60v620h-60Zm280 0v-440h60v440h-60Z"/></svg>
           </span>
           <h1 class="pt-brand-title">Usage Bar</h1>
-          ${payload.update?.hasUpdate && payload.update.latestVersion ? `<button type="button" class="badge-soft badge-warn" style="cursor:pointer;border:none" data-action="tab" data-tab="settings" title="前往设置页更新">新版 v${esc(payload.update.latestVersion)}</button>` : ''}
+          ${payload.update?.hasUpdate && payload.update.latestVersion ? `<button type="button" class="badge-soft badge-warn" style="cursor:pointer;border:none" data-action="tab" data-tab="settings" title="${esc(t(loc, 'checkUpdate'))}">v${esc(payload.update.latestVersion)}</button>` : ''}
         </div>
         <div class="pt-header-right">
-          <nav class="nav-pills" role="tablist" aria-label="页面导航">${tabsHtml}</nav>
-          <button type="button" class="icon-btn" data-action="refresh" ${state.loading ? 'disabled' : ''} title="手动刷新 (R)" aria-label="手动刷新">
+          <nav class="nav-pills" role="tablist" aria-label="Navigation">${tabsHtml}</nav>
+          <div class="export-wrap">
+            <button type="button" class="btn" data-action="toggle-export" aria-expanded="${state.exportOpen}">${esc(t(loc, 'exportBtn'))} ▾</button>
+            ${exportMenuHtml}
+          </div>
+          <button type="button" class="icon-btn" data-action="refresh" ${state.loading ? 'disabled' : ''} title="${esc(t(loc, 'refreshTitle'))}" aria-label="${esc(t(loc, 'refreshTitle'))}">
             <svg class="${state.loading ? 'spinning' : ''}" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.75h-2.75"/></svg>
           </button>
         </div>
@@ -1118,7 +1441,7 @@ export function createDashboardController(transport: DashboardTransport) {
       ${bodyHtml}
 
       <footer class="sources-footer">
-        <span>Antigravity 本机统计 / ModelDial / Google AI Pricing</span>
+        <span>${esc(t(loc, 'footerSource'))}</span>
         <span>v${esc(payload.pluginVersion)}</span>
       </footer>
     `;
@@ -1127,11 +1450,55 @@ export function createDashboardController(transport: DashboardTransport) {
   function bindEvents(): void {
     document.addEventListener('click', (event) => {
       const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]');
-      if (!target) return;
+      if (!target) {
+        if (state.exportOpen && !(event.target as HTMLElement | null)?.closest('.export-wrap')) {
+          state.exportOpen = false;
+          render();
+        }
+        return;
+      }
       const action = target.dataset.action;
+
+      if (action !== 'toggle-export' && state.exportOpen) {
+        state.exportOpen = false;
+      }
 
       if (action === 'refresh') {
         void triggerRefresh(true);
+      } else if (action === 'toggle-export') {
+        state.exportOpen = !state.exportOpen;
+        render();
+      } else if (action === 'export-fmt') {
+        const fmt = target.dataset.fmt as 'md' | 'csv' | 'json';
+        if (fmt && state.payload) {
+          const file = buildExportData(state.payload, fmt);
+          triggerDownload(file.filename, file.content, file.mime);
+        }
+        render();
+      } else if (action === 'open-conv') {
+        const cid = target.dataset.conv || '';
+        if (cid && transport.navigateConversation) {
+          void transport.navigateConversation(cid);
+        }
+      } else if (action === 'toggle-cal-details') {
+        state.calDetailsOpen = !state.calDetailsOpen;
+        render();
+      } else if (action === 'reset-cal') {
+        if (transport.resetCalibration) {
+          void runRequest(() => transport.resetCalibration!(rangeArgs()));
+        }
+      } else if (action === 'copy-cdp-flag') {
+        try {
+          void navigator.clipboard?.writeText('--remote-debugging-port=0');
+        } catch {
+          // Ignore clipboard unavailable
+        }
+        state.copiedCdpFlag = true;
+        render();
+        setTimeout(() => {
+          state.copiedCdpFlag = false;
+          render();
+        }, 1800);
       } else if (action === 'tab') {
         const nextTab = target.dataset.tab as DashboardTab;
         if (nextTab) {
@@ -1197,6 +1564,12 @@ export function createDashboardController(transport: DashboardTransport) {
       } else if (target.id === 'ui-inline-mode-select') {
         const inlineDisplayMode = target.value as InlineDisplayMode;
         void runRequest(() => transport.setPreferences({ inlineDisplayMode, ...rangeArgs() }));
+      } else if (target.id === 'ui-low-threshold-select') {
+        const lowQuotaThreshold = Number(target.value);
+        void runRequest(() => transport.setPreferences({ lowQuotaThreshold, ...rangeArgs() }));
+      } else if (target.id === 'ui-locale-select') {
+        const locale = target.value as UiLocale;
+        void runRequest(() => transport.setPreferences({ locale, ...rangeArgs() }));
       }
     });
 
@@ -1212,7 +1585,8 @@ export function createDashboardController(transport: DashboardTransport) {
       const inInput = active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.tagName === 'SELECT';
 
       if (event.key === 'Escape') {
-        if (state.expandedGroups.size || state.expandedSegments.size || state.selectedDayKey) {
+        if (state.exportOpen || state.expandedGroups.size || state.expandedSegments.size || state.selectedDayKey) {
+          state.exportOpen = false;
           state.expandedGroups.clear();
           state.expandedSegments.clear();
           state.selectedDayKey = null;
@@ -1241,7 +1615,7 @@ export function createDashboardController(transport: DashboardTransport) {
         nextBtn?.focus();
       }
 
-      if (active?.classList.contains('pill-btn') && active.closest('[aria-label="统计周期"]') && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+      if (active?.classList.contains('pill-btn') && active.closest('[data-role="preset-tabs"]') && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
         event.preventDefault();
         const order: RangePreset[] = ['10m', 'today', 'week', '30d', 'custom'];
         const idx = order.indexOf(state.preset);
