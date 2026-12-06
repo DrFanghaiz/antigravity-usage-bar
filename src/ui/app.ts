@@ -6,7 +6,7 @@ import {
 import type { UsageDashboardPayload } from '../shared/types.js';
 import { createDashboardController } from './dashboard.js';
 
-const app = new App({ name: 'Antigravity Usage Bar', version: '2.1.1' }, {});
+const app = new App({ name: 'Antigravity Usage Bar', version: '2.1.2' }, {});
 
 const controller = createDashboardController({
   async refresh(args) {
