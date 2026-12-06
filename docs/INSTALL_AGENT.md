@@ -22,7 +22,7 @@
 - 禁止修改用户的其他插件、`~/.gemini/antigravity/conversations/` 聊天库、账号凭证或强行结束当前正在承载对话的 `Antigravity.exe` 进程。
 
 ### 2. 方式 A：从 GitHub Release 安装（推荐，无需编译）
-1. 查询最新 Release（或使用 `v2.0.0`）中的附件 `antigravity-usage-bar-v*.zip`：
+1. 查询最新 Release（当前最新 `v2.1.2`）中的附件 `antigravity-usage-bar-v*.zip`：
    - 仓库：`https://github.com/DrFanghaiz/antigravity-usage-bar/releases`
 2. 下载后解压至插件目录（若目标目录已存在，保留其父级权限并覆盖更新）：
    - 目标路径：`%USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\`
@@ -30,7 +30,7 @@
      ```powershell
      $dest = Join-Path $env:USERPROFILE ".gemini\config\plugins\antigravity-usage-bar"
      New-Item -ItemType Directory -Force -Path $dest | Out-Null
-     Expand-Archive -Path ".\antigravity-usage-bar-v2.0.0.zip" -DestinationPath $dest -Force
+     Expand-Archive -Path ".\antigravity-usage-bar-v2.1.2.zip" -DestinationPath $dest -Force
      ```
 3. 核对 `$dest\plugin.json` 与 `$dest\sidecars\usage-bar\sidecar.json` 均已存在。
 
@@ -52,7 +52,7 @@ npm run install:local
 
 ### 5. 收尾与反馈
 - 核对 `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\plugin.json` 中的 `version` 字段。
-- 提示用户在完成当前会话后重启一次 Antigravity，即可在左侧栏 `Powertools` 下方看到 `Usage Bar` 入口，以及会话顶栏与回复行内的实时额度估算。
+- 提示用户在完成当前会话后重启一次 Antigravity，即可在左侧栏看到 `Usage Bar` 入口，以及会话顶栏与回复底栏内的实时额度估算；后续可在「基准与设置」页点击「检查更新」一键升级。
 
 ---
 
