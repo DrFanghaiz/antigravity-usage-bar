@@ -518,8 +518,10 @@ function resolveTierRatios(catalogEntries: ModelDialBenchmarkEntry[]): {
 
 /**
  * Estimates quota percentage consumed against ModelDial Antigravity benchmarks.
- * Uses dual-constraint (API compute cost + token bandwidth floor), 3x heavy-tier scaling
- * for Gemini 4 Carbon / Argon, and optional per-account empirical calibration.
+ * Uses API compute-cost (USD) as the primary scale so high-cache-hit sessions
+ * accurately reflect Gemini 4's 95% cache discount, with 3x heavy-tier scaling
+ * for Gemini 4 Carbon / Argon, empirical Hydrogen pool ratio, token-cap fallback
+ * for unpriced models, and optional per-account empirical calibration.
  */
 export function estimateQuotaUsage(
   models: ModelUsageSummary[],
@@ -614,8 +616,8 @@ export function estimateQuotaUsage(
       }
     } else if (isHydrogen) {
       if (!usdCap && (neonWin.apiUsd || avgPoolApiRef)) {
-        // Hydrogen is priced at half Neon per token; empirically tracks ~0.87x of Neon's API USD budget
-        usdCap = (neonWin.apiUsd ?? avgPoolApiRef!) * 0.87;
+        // Hydrogen is priced at half Neon per token; empirically draws ~1.30x per API dollar (~0.77x Neon USD cap)
+        usdCap = (neonWin.apiUsd ?? avgPoolApiRef!) * 0.77;
         isIndirect = true;
       }
     }
@@ -647,21 +649,16 @@ export function estimateQuotaUsage(
       isIndirect = true;
     }
 
-    if (pTok !== null && pUsd !== null) {
-      // Dominant compute/bandwidth ceiling: cost governs normal/low cache, token floor guards 95%+ cache
-      const dominant = Math.max(pTok, pUsd);
-      const secondary = Math.min(pTok, pUsd);
-      totalMin += 0.85 * dominant + 0.15 * secondary;
-      totalMax += dominant;
+    if (pUsd !== null) {
+      // Compute-cost (API USD) governs quota deduction and preserves the 95% cache-read discount.
+      totalMin += pUsd;
+      totalMax += pUsd;
     } else if (loOnly !== null && hiOnly !== null) {
       totalMin += loOnly;
       totalMax += hiOnly;
     } else if (pTok !== null) {
       totalMin += pTok;
       totalMax += pTok;
-    } else if (pUsd !== null) {
-      totalMin += pUsd;
-      totalMax += pUsd;
     } else {
       unbenchmarked.push(m.model);
     }

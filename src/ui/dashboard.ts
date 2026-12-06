@@ -14,7 +14,7 @@ import type {
 
 const AUTO_REFRESH_MS = 5 * 60 * 1000;
 
-export type DashboardTab = 'overview' | 'models' | 'quota' | 'settings';
+export type DashboardTab = 'overview' | 'details' | 'settings';
 export type HeatmapMetric = 'tokens' | 'requests' | 'usd';
 
 export interface DashboardTransport {
@@ -79,6 +79,12 @@ function fmtShortDateTime(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtIsoLocal(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? fmtShortDateTime(ms) : '—';
 }
 
 function fmtCountdown(resetTimeMs: number | null, nowMs: number): string {
@@ -324,6 +330,14 @@ export function createDashboardController(transport: DashboardTransport) {
     const pctText = pct !== null ? `${pct}%` : '不可用';
     const fillWidth = pct !== null ? Math.max(0, Math.min(100, pct)) : 0;
     const resetText = fmtCountdown(group.resetTimeMs, nowMs);
+    const isWeeklyCapped =
+      group.resetTimeMs !== null &&
+      group.resetTimeMs - nowMs > 6 * 3_600_000 &&
+      pct !== null &&
+      pct < 100;
+    const weeklyBadge = isWeeklyCapped
+      ? `<span class="badge-soft badge-warn" title="当前剩余百分比受周额度上限约束（非 5h 窗口）">周额度受限</span>`
+      : '';
     const isExpanded = state.expandedGroups.has(group.key);
     const chips = isExpanded
       ? `<div class="model-chips">${group.models
@@ -334,7 +348,7 @@ export function createDashboardController(transport: DashboardTransport) {
     return `
       <article class="quota-row-card" aria-label="${esc(group.label)}">
         <div class="quota-card-head">
-          <div class="quota-group-name" title="${esc(group.label)}">${esc(group.label)}</div>
+          <div class="quota-group-name" title="${esc(group.label)}">${esc(group.label)} ${weeklyBadge}</div>
           <div class="quota-pct ${tone}">${esc(pctText)}</div>
         </div>
         <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}">
@@ -374,8 +388,13 @@ export function createDashboardController(transport: DashboardTransport) {
             ${delta.partialReasons.length ? `<div>提示：${esc(delta.partialReasons.join('；'))}</div>` : ''}
             ${delta.segments
               .map(
-                (seg) =>
-                  `<div class="segment-item"><span>第 ${seg.index} 段 / ${fmtShortDateTime(seg.startMs)} → ${fmtShortDateTime(seg.endMs)} (${seg.sampleCount}点)</span><span>${seg.startPercent}% → ${seg.endPercent}% (${seg.deltaPp >= 0 ? `−${seg.deltaPp}` : `+${Math.abs(seg.deltaPp)}`} pp)</span></div>`,
+                (seg) => {
+                  const winTag =
+                    seg.resetTimeMs !== null && seg.resetTimeMs - seg.endMs > 6 * 3_600_000
+                      ? ' [周]'
+                      : '';
+                  return `<div class="segment-item"><span>第 ${seg.index} 段${winTag} / ${fmtShortDateTime(seg.startMs)} → ${fmtShortDateTime(seg.endMs)} (${seg.sampleCount}点)</span><span>${seg.startPercent}% → ${seg.endPercent}% (${seg.deltaPp >= 0 ? `−${seg.deltaPp}` : `+${Math.abs(seg.deltaPp)}`} pp)</span></div>`;
+                },
               )
               .join('')}
           </div>`
@@ -549,9 +568,8 @@ export function createDashboardController(transport: DashboardTransport) {
 
     const tabsHtml = ([
       ['overview', '概览'],
-      ['models', '模型与会话'],
-      ['quota', '额度与采样'],
-      ['settings', '设置'],
+      ['details', '明细与采样'],
+      ['settings', '基准与设置'],
     ] as Array<[DashboardTab, string]>)
       .map(
         ([tabId, label]) =>
@@ -635,7 +653,14 @@ export function createDashboardController(transport: DashboardTransport) {
     const winTag = selectedDay ? `${windowShortName(est.windowKind)} / ${selectedDay.dateKey.slice(5)}` : windowShortName(est.windowKind);
     const unbenchTip = est.unbenchmarkedModels.length > 0 ? ` / 未计入: ${est.unbenchmarkedModels.join(', ')}` : '';
     const estSub1 = `${secondaryLabel}窗口 ${fmtEstimatePct(secondaryEst)} / ${planDisplayName(est.planKey)}`;
-    const estSub2 = est.unbenchmarkedModels.length > 0 ? `未计入: ${est.unbenchmarkedModels.join(', ')}` : est.isIndirect ? '基于同池 API 等值推算' : 'ModelDial 实测基准';
+    const calSuffix =
+      est.windowKind === '5h' && payload.calibration && Math.abs(payload.calibration.factor5h - 1) >= 0.02
+        ? ` · 校准 ×${payload.calibration.factor5h.toFixed(2)}`
+        : '';
+    const estSub2 =
+      est.unbenchmarkedModels.length > 0
+        ? `未计入: ${est.unbenchmarkedModels.join(', ')}`
+        : `${est.isIndirect ? '基于 API 等值推算' : 'ModelDial API 等值基准'}${calSuffix}`;
 
     const avgUsdPerReq =
       activeUsd !== null && activeRequests > 0
@@ -740,7 +765,7 @@ export function createDashboardController(transport: DashboardTransport) {
 
     const fullModelTableHtml =
       localUsage.models.length > 0
-        ? `<table class="model-table">
+        ? `<div class="table-wrap"><table class="model-table">
             <thead>
               <tr>
                 <th>模型</th>
@@ -765,13 +790,13 @@ export function createDashboardController(transport: DashboardTransport) {
                 )
                 .join('')}
             </tbody>
-          </table>`
+          </table></div>`
         : '<div class="empty-note">当前时间段暂无模型调用记录</div>';
 
     const topConversations = localUsage.topConversations ?? [];
     const fullConvTableHtml =
       topConversations.length > 0
-        ? `<table class="model-table">
+        ? `<div class="table-wrap"><table class="model-table">
             <thead>
               <tr>
                 <th>会话 ID</th>
@@ -796,7 +821,7 @@ export function createDashboardController(transport: DashboardTransport) {
                 )
                 .join('')}
             </tbody>
-          </table>`
+          </table></div>`
         : '<div class="empty-note">当前时间段暂无会话记录</div>';
 
     const quotaCardsHtml =
@@ -808,7 +833,7 @@ export function createDashboardController(transport: DashboardTransport) {
     const activeBenchmarks = payload.modelDial.entries.filter((e) => e.planKey === activePlanKey);
     const benchmarkTableHtml =
       activeBenchmarks.length > 0
-        ? `<table class="model-table">
+        ? `<div class="table-wrap"><table class="model-table">
             <thead>
               <tr>
                 <th>模型 (${esc(planDisplayName(activePlanKey))})</th>
@@ -823,29 +848,40 @@ export function createDashboardController(transport: DashboardTransport) {
                 .map(
                   (b) => `<tr>
                     <td>${esc(b.modelName)}</td>
-                    <td>${b.fiveHourTokens ? fmtTokens(b.fiveHourTokens) : '—'}</td>
-                    <td>${b.fiveHourApiUsd ? `$${b.fiveHourApiUsd.toFixed(2)}` : '—'}</td>
-                    <td>${b.weeklyTokens ? fmtTokens(b.weeklyTokens) : '—'}</td>
-                    <td>${b.weeklyApiUsd ? `$${b.weeklyApiUsd.toFixed(2)}` : '—'}</td>
+                    <td>${b.fiveHourTokens ? fmtTokens(b.fiveHourTokens) : '<span class="cell-muted">—</span>'}</td>
+                    <td>${b.fiveHourApiUsd ? `$${b.fiveHourApiUsd.toFixed(2)}` : '<span class="cell-muted">—</span>'}</td>
+                    <td>${b.weeklyTokens ? fmtTokens(b.weeklyTokens) : '<span class="cell-muted">—</span>'}</td>
+                    <td>${b.weeklyApiUsd ? `$${b.weeklyApiUsd.toFixed(2)}` : '<span class="cell-muted">—</span>'}</td>
                   </tr>`,
                 )
                 .join('')}
             </tbody>
-          </table>`
+          </table></div>`
         : '<div class="empty-note">当前套餐暂无 ModelDial 对照基准</div>';
 
     const cal = payload.calibration;
-    const calStatusText =
-      cal && cal.segmentCount >= 2 && cal.observedPp >= 30
-        ? `实测自校准：5h 系数 ×${cal.factor5h.toFixed(3)}（基于本账号 ${cal.segmentCount} 段共 ${cal.observedPp} pp 干净采样）`
-        : '实测自校准：采样积累中（达 2 段且 ≥30 pp 干净采样后自动开启）';
-
-    const cdpStatusText =
-      payload.cdpAttached === undefined
-        ? ''
-        : payload.cdpAttached
-          ? ' / 聊天页注入：已连接'
-          : ' / 聊天页注入：未检测到调试端口';
+    const calReady = Boolean(cal && cal.segmentCount >= 1 && cal.observedPp >= 15);
+    const calText =
+      cal && calReady
+        ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount} 段 / ${cal.observedPp} pp)`
+        : '采样积累中，满 15 pp 自动启用';
+    const mdStateLabel =
+      payload.modelDial.status === 'live'
+        ? '已同步'
+        : payload.modelDial.status === 'snapshot'
+          ? '内置快照'
+          : payload.modelDial.status;
+    const upd = payload.update;
+    const updBadge = upd?.hasUpdate && upd.latestVersion
+      ? `<span class="badge-soft badge-warn">有新版本 v${esc(upd.latestVersion)}</span>`
+      : upd?.status === 'error'
+        ? '<span class="badge-soft badge-danger">检测失败</span>'
+        : upd?.status === 'up_to_date'
+          ? '<span class="badge-soft badge-success">已是最新</span>'
+          : '<span class="badge-soft badge-neutral">未检测</span>';
+    const showUpdMsg = Boolean(
+      upd?.message && (upd.status === 'error' || upd.hasUpdate || upd.status === 'updated'),
+    );
 
     let bodyHtml = '';
     if (state.activeTab === 'overview') {
@@ -856,14 +892,14 @@ export function createDashboardController(transport: DashboardTransport) {
           <section class="section-card" aria-label="模型剩余额度">
             <div class="card-head">
               <h2 class="card-title">官方实时剩余额度</h2>
-              <button type="button" class="btn btn-ghost" data-action="tab" data-tab="quota">采样变化 →</button>
+              <button type="button" class="btn btn-ghost" data-action="tab" data-tab="details">采样变化 →</button>
             </div>
             ${quotaCardsHtml}
           </section>
           <section class="section-card" aria-label="模型消耗分布">
             <div class="card-head">
               <h2 class="card-title">模型分布${selectedDay ? ` (${esc(selectedDay.dateKey.slice(5))})` : ''}</h2>
-              <button type="button" class="btn btn-ghost" data-action="tab" data-tab="models">会话与明细 →</button>
+              <button type="button" class="btn btn-ghost" data-action="tab" data-tab="details">会话与明细 →</button>
             </div>
             ${compBarHtml}
             ${topModelsBarsHtml}
@@ -871,7 +907,7 @@ export function createDashboardController(transport: DashboardTransport) {
           </section>
         </div>
       `;
-    } else if (state.activeTab === 'models') {
+    } else if (state.activeTab === 'details') {
       bodyHtml = `
         <section class="section-card" aria-label="按模型用量明细">
           <div class="card-head">
@@ -889,79 +925,147 @@ export function createDashboardController(transport: DashboardTransport) {
           </div>
           ${fullConvTableHtml}
         </section>
-      `;
-    } else if (state.activeTab === 'quota') {
-      bodyHtml = `
-        <section class="section-card" aria-label="官方剩余额度分组">
-          <div class="card-head">
-            <h2 class="card-title">官方实时剩余额度</h2>
-            <span class="card-sub">${esc(quota.source)}</span>
-          </div>
-          ${quotaCardsHtml}
-        </section>
         <section class="section-card" aria-label="账号采样变化与分段">
           <div class="card-head">
-            <h2 class="card-title">账号采样变化</h2>
-            <span class="card-sub">跨重置自动分段</span>
+            <div class="card-title-group">
+              <h2 class="card-title">账号采样变化</h2>
+              <span class="card-sub">跨重置自动分段</span>
+            </div>
+            <button type="button" class="btn btn-ghost" data-action="tab" data-tab="settings">套餐与基准 →</button>
           </div>
           ${quotaDeltas.length > 0 ? `<div class="delta-list">${quotaDeltas.map(renderDeltaRow).join('')}</div>` : '<div class="empty-note">当前账号在该区间暂无采样变化记录</div>'}
-        </section>
-        <section class="section-card" aria-label="ModelDial 基准对照">
-          <div class="card-head">
-            <h2 class="card-title">ModelDial 套餐基准 (${esc(planDisplayName(activePlanKey))})</h2>
-            <span class="card-sub">${esc(payload.modelDial.lastSuccessAtIso ?? '—')}</span>
-          </div>
-          ${benchmarkTableHtml}
         </section>
       `;
     } else {
       bodyHtml = `
-        <section class="section-card" aria-label="估算与基准设置">
-          <div class="card-head">
-            <h2 class="card-title">估算与显示设置</h2>
-            <button type="button" class="btn" data-action="sync-modeldial">同步 ModelDial 基准</button>
+        <div class="settings-grid">
+          <section class="section-card" aria-label="估算与显示偏好">
+            <div class="card-head">
+              <h2 class="card-title">估算与显示偏好</h2>
+              <span class="card-sub">修改后立即生效</span>
+            </div>
+            <div class="setting-list">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label class="setting-label" for="ui-plan-select">参考套餐</label>
+                  <span class="setting-desc">用于本机 5h 与周额度估算的对照基准</span>
+                </div>
+                <select id="ui-plan-select" class="field-input setting-control">
+                  <option value="auto" ${payload.preferences.planKey === null ? 'selected' : ''}>自动识别 (${esc(planDisplayName(payload.detectedPlanKey))})</option>
+                  <option value="pro" ${payload.preferences.planKey === 'pro' ? 'selected' : ''}>AI Pro ($19.99)</option>
+                  <option value="ultra5x" ${payload.preferences.planKey === 'ultra5x' ? 'selected' : ''}>AI Ultra 5× ($99.99)</option>
+                  <option value="ultra20x" ${payload.preferences.planKey === 'ultra20x' ? 'selected' : ''}>AI Ultra 20× ($199.99)</option>
+                </select>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label class="setting-label" for="ui-win-select">面板主估算窗口</label>
+                  <span class="setting-desc">概览页首张核心指标卡优先展示的窗口</span>
+                </div>
+                <select id="ui-win-select" class="field-input setting-control">
+                  <option value="5h" ${payload.preferences.windowKind === '5h' ? 'selected' : ''}>5 小时窗口</option>
+                  <option value="weekly" ${payload.preferences.windowKind === 'weekly' ? 'selected' : ''}>周参考窗口</option>
+                </select>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label class="setting-label" for="ui-inline-mode-select">会话与单轮显示模式</label>
+                  <span class="setting-desc">控制聊天顶部徽章与回复用时旁的内联展示</span>
+                </div>
+                <select id="ui-inline-mode-select" class="field-input setting-control">
+                  <option value="both" ${(payload.preferences.inlineDisplayMode ?? 'both') === 'both' ? 'selected' : ''}>同时显示 (5h / 周)</option>
+                  <option value="5h" ${payload.preferences.inlineDisplayMode === '5h' ? 'selected' : ''}>仅显示 5h 窗口</option>
+                  <option value="weekly" ${payload.preferences.inlineDisplayMode === 'weekly' ? 'selected' : ''}>仅显示周额度</option>
+                </select>
+              </div>
+            </div>
+            <div class="privacy-note">本地仅读取对话数值计数与时间，不保存聊天正文、提示词或凭证。</div>
+          </section>
+
+          <div class="settings-side">
+            <section class="section-card" aria-label="插件版本与更新">
+              <div class="card-head">
+                <h2 class="card-title">插件版本与更新</h2>
+                ${updBadge}
+              </div>
+              <div class="status-kv-list">
+                <div class="status-kv-row">
+                  <span class="status-kv-key">当前版本</span>
+                  <span class="status-kv-val">v${esc(payload.pluginVersion)}</span>
+                </div>
+                <div class="status-kv-row">
+                  <span class="status-kv-key">GitHub 最新</span>
+                  <span class="status-kv-val">${upd?.latestVersion ? `v${esc(upd.latestVersion)}` : '—'}</span>
+                </div>
+                <div class="status-kv-row">
+                  <span class="status-kv-key">上次检测</span>
+                  <span class="status-kv-val">${esc(fmtIsoLocal(upd?.checkedAtIso))}</span>
+                </div>
+              </div>
+              ${showUpdMsg && upd?.message ? `<div class="card-sub">${esc(upd.message)}</div>` : ''}
+              <div class="update-actions">
+                <button type="button" class="btn" data-action="check-update" ${state.loading ? 'disabled' : ''}>检查更新</button>
+                ${upd?.hasUpdate && upd.latestVersion ? `<button type="button" class="btn btn-primary" data-action="apply-update" ${state.loading ? 'disabled' : ''}>一键更新到 v${esc(upd.latestVersion)}</button>` : ''}
+                <a class="btn btn-ghost" href="${esc(upd?.releaseUrl ?? 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases')}" target="_blank" rel="noreferrer">Release 页面</a>
+              </div>
+            </section>
+
+            <section class="section-card" aria-label="运行状态与自校准">
+              <div class="card-head">
+                <h2 class="card-title">运行状态与自校准</h2>
+              </div>
+              <div class="status-kv-list">
+                <div class="status-kv-row">
+                  <span class="status-kv-key">自校准引擎</span>
+                  <span class="status-kv-val"><i class="status-dot ${calReady ? 'ok' : 'neutral'}"></i><span>${esc(calText)}</span></span>
+                </div>
+                <div class="status-kv-row">
+                  <span class="status-kv-key">ModelDial 基准</span>
+                  <span class="status-kv-val"><i class="status-dot ${payload.modelDial.status === 'live' ? 'ok' : 'neutral'}"></i><span>${esc(mdStateLabel)} / ${esc(fmtIsoLocal(payload.modelDial.lastSuccessAtIso))}</span></span>
+                </div>
+                ${
+                  payload.cdpAttached !== undefined
+                    ? `<div class="status-kv-row">
+                        <span class="status-kv-key">聊天页注入 (CDP)</span>
+                        <span class="status-kv-val"><i class="status-dot ${payload.cdpAttached ? 'ok' : 'warn'}"></i><span>${payload.cdpAttached ? '已连接' : '未检测到调试端口'}</span></span>
+                      </div>`
+                    : ''
+                }
+              </div>
+            </section>
           </div>
-          <div class="custom-inputs">
-            <label class="field-label">参考套餐
-              <select id="ui-plan-select" class="field-input">
-                <option value="auto" ${payload.preferences.planKey === null ? 'selected' : ''}>自动识别 (${esc(planDisplayName(payload.detectedPlanKey))})</option>
-                <option value="pro" ${payload.preferences.planKey === 'pro' ? 'selected' : ''}>AI Pro ($19.99)</option>
-                <option value="ultra5x" ${payload.preferences.planKey === 'ultra5x' ? 'selected' : ''}>AI Ultra 5× ($99.99)</option>
-                <option value="ultra20x" ${payload.preferences.planKey === 'ultra20x' ? 'selected' : ''}>AI Ultra 20× ($199.99)</option>
-              </select>
-            </label>
-            <label class="field-label">面板主估算窗口
-              <select id="ui-win-select" class="field-input">
-                <option value="5h" ${payload.preferences.windowKind === '5h' ? 'selected' : ''}>5 小时窗口</option>
-                <option value="weekly" ${payload.preferences.windowKind === 'weekly' ? 'selected' : ''}>周参考窗口</option>
-              </select>
-            </label>
-            <label class="field-label">会话与单轮显示模式
-              <select id="ui-inline-mode-select" class="field-input">
-                <option value="both" ${(payload.preferences.inlineDisplayMode ?? 'both') === 'both' ? 'selected' : ''}>同时显示 (5h / 周)</option>
-                <option value="5h" ${payload.preferences.inlineDisplayMode === '5h' ? 'selected' : ''}>仅显示 5h 窗口</option>
-                <option value="weekly" ${payload.preferences.inlineDisplayMode === 'weekly' ? 'selected' : ''}>仅显示周额度</option>
-              </select>
-            </label>
-          </div>
-          <div class="card-sub">ModelDial 状态：${esc(payload.modelDial.status === 'live' ? '已同步' : payload.modelDial.status === 'snapshot' ? '内置快照' : payload.modelDial.status)} / ${esc(payload.modelDial.lastSuccessAtIso ?? '—')}${esc(cdpStatusText)}</div>
-          <div class="card-sub">${esc(calStatusText)}</div>
-          <div class="card-sub">本地仅读取对话数值计数与时间，不保存聊天正文、提示词或凭证。</div>
-        </section>
-        <section class="section-card" aria-label="插件版本与更新">
+        </div>
+
+        <section class="section-card" aria-label="ModelDial 套餐基准">
           <div class="card-head">
-            <h2 class="card-title">插件版本与更新</h2>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-              <button type="button" class="btn" data-action="check-update" ${state.loading ? 'disabled' : ''}>检查更新</button>
-              ${payload.update?.hasUpdate && payload.update.latestVersion ? `<button type="button" class="btn btn-primary" data-action="apply-update" ${state.loading ? 'disabled' : ''}>一键更新到 v${esc(payload.update.latestVersion)}</button>` : ''}
-              <a class="btn btn-ghost" href="${esc(payload.update?.releaseUrl ?? 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases')}" target="_blank" rel="noreferrer">Release 页面</a>
+            <div class="card-title-group">
+              <h2 class="card-title">ModelDial 套餐基准</h2>
+              <span class="plan-badge">${esc(planDisplayName(activePlanKey))}</span>
+            </div>
+            <div class="card-head-actions">
+              <span class="card-sub">更新于 ${esc(fmtIsoLocal(payload.modelDial.lastSuccessAtIso))}</span>
+              <button type="button" class="btn" data-action="sync-modeldial" ${state.loading ? 'disabled' : ''}>同步基准</button>
             </div>
           </div>
-          <div class="card-sub">当前版本：v${esc(payload.pluginVersion)}${payload.update?.latestVersion ? ` / GitHub 最新：v${esc(payload.update.latestVersion)}` : ''}${payload.update?.checkedAtIso ? ` / 检测时间：${esc(payload.update.checkedAtIso)}` : ''}</div>
-          ${payload.update?.message ? `<div class="card-sub">${esc(payload.update.message)}</div>` : ''}
+          ${benchmarkTableHtml}
         </section>
       `;
     }
+
+    const filterSectionHtml =
+      state.activeTab !== 'settings'
+        ? `<div class="filter-bar">
+            <div class="filter-left">
+              <div class="pill-group" role="tablist" aria-label="统计周期">${presetPillsHtml}</div>
+              <div class="account-chip">${acctHtml}</div>
+            </div>
+            <div class="filter-right">
+              <span>${fmtShortDateTime(payload.range.startMs)} → ${fmtShortDateTime(payload.range.endMs)}</span>
+              <span class="${statusChipClass}">${esc(statusChipText)}</span>
+            </div>
+          </div>
+          ${customRangeHtml}`
+        : '';
 
     root.innerHTML = `
       <header class="pt-header">
@@ -980,19 +1084,8 @@ export function createDashboardController(transport: DashboardTransport) {
         </div>
       </header>
 
-      <div class="filter-bar">
-        <div class="filter-left">
-          <div class="pill-group" role="tablist" aria-label="统计周期">${presetPillsHtml}</div>
-          <div class="account-chip">${acctHtml}</div>
-        </div>
-        <div class="filter-right">
-          <span>${fmtShortDateTime(payload.range.startMs)} → ${fmtShortDateTime(payload.range.endMs)}</span>
-          <span class="${statusChipClass}">${esc(statusChipText)}</span>
-        </div>
-      </div>
-
+      ${filterSectionHtml}
       ${banners.join('')}
-      ${customRangeHtml}
       ${bodyHtml}
 
       <footer class="sources-footer">
@@ -1104,7 +1197,7 @@ export function createDashboardController(transport: DashboardTransport) {
 
       if (active?.classList.contains('nav-pill') && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
         event.preventDefault();
-        const order: DashboardTab[] = ['overview', 'models', 'quota', 'settings'];
+        const order: DashboardTab[] = ['overview', 'details', 'settings'];
         const idx = order.indexOf(state.activeTab);
         const nextIdx =
           event.key === 'ArrowRight'

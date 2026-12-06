@@ -397,6 +397,17 @@ export class LocalUsageReader {
 
       const stepTimes = new Map<number, number>();
       const userStepIndices: number[] = [];
+      const stepUsageCandidates: Array<{
+        responseId: string;
+        stepIndex: number;
+        timestampMs: number;
+        model: string;
+        inputTokens: number;
+        cacheReadTokens: number;
+        outputTokens: number;
+        thinkingTokens: number;
+        totalTokens: number;
+      }> = [];
       for (const row of db.prepare('SELECT idx, step_type, metadata FROM steps ORDER BY idx').all()) {
         if (typeof row.idx !== 'number') continue;
         if (row.step_type === USER_INPUT_STEP_TYPE) {
@@ -410,6 +421,35 @@ export class LocalUsageReader {
           );
           if (createdMs !== null) {
             stepTimes.set(row.idx, createdMs);
+            const rawStepUsage = metaMap.get(9)?.[0];
+            if (rawStepUsage instanceof Uint8Array) {
+              try {
+                const u = decodeProtoFields(rawStepUsage);
+                const inputTokens = Math.max(0, protoFirstNumber(u, 2, 0));
+                const cacheReadTokens = Math.max(0, protoFirstNumber(u, 5, 0));
+                const outputTokens = Math.max(0, protoFirstNumber(u, 3, 0));
+                const thinkingTokens = Math.max(0, protoFirstNumber(u, 9, 0));
+                const totalTokens = inputTokens + cacheReadTokens + outputTokens;
+                const responseId = protoString(u, 7) || protoString(u, 11);
+                if (totalTokens > 0 && responseId) {
+                  const modelEnum = protoFirstNumber(u, 1, 0);
+                  const model = KNOWN_MODEL_ENUMS.get(modelEnum) || (modelEnum ? `model-${modelEnum}` : 'unknown');
+                  stepUsageCandidates.push({
+                    responseId,
+                    stepIndex: row.idx,
+                    timestampMs: createdMs,
+                    model,
+                    inputTokens,
+                    cacheReadTokens,
+                    outputTokens,
+                    thinkingTokens,
+                    totalTokens,
+                  });
+                }
+              } catch {
+                // Ignore malformed step usage
+              }
+            }
           }
         } catch {
           // Ignore malformed step metadata
@@ -417,6 +457,7 @@ export class LocalUsageReader {
       }
 
       const records: UsageRecord[] = [];
+      const genUsageIds = new Set<string>();
       let missingTimestampCount = 0;
 
       for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all()) {
@@ -425,6 +466,8 @@ export class LocalUsageReader {
           const gen = decodeProtoFields(row.data);
           const chat = protoNested(gen, 1);
           const usage = protoNested(chat, 4);
+          const usageResponseId = protoString(usage, 7) || protoString(usage, 11);
+          if (usageResponseId) genUsageIds.add(usageResponseId);
           const inputTokens = Math.max(0, protoFirstNumber(usage, 2, 0));
           const cacheReadTokens = Math.max(0, protoFirstNumber(usage, 5, 0));
           const outputTokens = Math.max(0, protoFirstNumber(usage, 3, 0));
@@ -453,8 +496,9 @@ export class LocalUsageReader {
 
           const timestampMs = Math.min(...timestamps);
           const requestId = extractRequestId(chat);
+          if (requestId) genUsageIds.add(requestId);
           const executionId = protoString(gen, 4);
-          const id = requestId || `${conversationId}:${executionId}:${row.idx}:${timestampMs}`;
+          const id = requestId || usageResponseId || `${conversationId}:${executionId}:${row.idx}:${timestampMs}`;
 
           records.push({
             id,
@@ -471,6 +515,24 @@ export class LocalUsageReader {
         } catch {
           // Skip incomplete generation row
         }
+      }
+
+      // Include step-only LLM calls (e.g. context compaction step_type=23) not duplicated in gen_metadata
+      for (const cand of stepUsageCandidates) {
+        if (genUsageIds.has(cand.responseId)) continue;
+        genUsageIds.add(cand.responseId);
+        records.push({
+          id: cand.responseId,
+          conversationId,
+          stepIndex: cand.stepIndex,
+          timestampMs: cand.timestampMs,
+          model: cand.model,
+          inputTokens: cand.inputTokens,
+          cacheReadTokens: cand.cacheReadTokens,
+          outputTokens: cand.outputTokens,
+          thinkingTokens: cand.thinkingTokens,
+          totalTokens: cand.totalTokens,
+        });
       }
 
       const result: ParsedDbData = {

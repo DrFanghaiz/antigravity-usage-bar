@@ -18,7 +18,7 @@ import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
 import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.1.0';
+export const PLUGIN_VERSION = '2.1.1';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
 
 export class UsageCore {

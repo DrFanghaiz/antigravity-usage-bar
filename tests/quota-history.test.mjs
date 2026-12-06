@@ -173,4 +173,24 @@ test('computeGroupDelta splits across reset boundaries, flags partial gaps, and 
   );
   assert.equal(jitterDelta.segments.length, 1);
   assert.equal(jitterDelta.deltaPp, 20);
+
+  // Starting consumption from idle 100% locks resetTime (>1m shift) without dropping the initial 100% -> 79.6% burn
+  const burnStartMs = Date.UTC(2026, 11, 3, 15, 0, 0);
+  const startFromFullDelta = computeGroupDelta(
+    'pool:gemini:test',
+    'Gemini 4',
+    [
+      { tsMs: burnStartMs, groupKey: 'pool:gemini:test', groupLabel: 'Gemini 4', remainingPercent: 100, resetTimeMs: burnStartMs + 5 * 3600_000, sessionSeq: 1 },
+      { tsMs: burnStartMs + 12 * 60_000, groupKey: 'pool:gemini:test', groupLabel: 'Gemini 4', remainingPercent: 100, resetTimeMs: burnStartMs + 5 * 3600_000 + 12 * 60_000, sessionSeq: 1 },
+      { tsMs: burnStartMs + 17 * 60_000, groupKey: 'pool:gemini:test', groupLabel: 'Gemini 4', remainingPercent: 79.6, resetTimeMs: burnStartMs + 5 * 3600_000 + 15 * 60_000, sessionSeq: 1 },
+      { tsMs: burnStartMs + 22 * 60_000, groupKey: 'pool:gemini:test', groupLabel: 'Gemini 4', remainingPercent: 47.3, resetTimeMs: burnStartMs + 5 * 3600_000 + 15 * 60_000, sessionSeq: 1 },
+    ],
+    burnStartMs - 60_000,
+    burnStartMs + 30 * 60_000,
+  );
+  assert.equal(startFromFullDelta.segments.length, 1);
+  assert.equal(startFromFullDelta.segments[0].startMs, burnStartMs + 12 * 60_000);
+  assert.equal(startFromFullDelta.segments[0].startPercent, 100);
+  assert.equal(startFromFullDelta.segments[0].endPercent, 47.3);
+  assert.equal(startFromFullDelta.deltaPp, 52.7);
 });

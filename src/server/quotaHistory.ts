@@ -302,8 +302,18 @@ export function computeGroupDelta(
     const prev = samples[i - 1];
     const curr = samples[i];
     const bothIdleFull = prev.remainingPercent >= 100 && curr.remainingPercent >= 100;
+    const currIsFiveHourWindow =
+      curr.resetTimeMs === null || curr.resetTimeMs - curr.tsMs <= 6 * 3_600_000;
+    // While idle at 100%, Antigravity rolls resetTime forward every poll; the first drop below 100%
+    // anchors resetTime to burnStart + 5h and must stay in the same segment rather than dropping the initial burn.
+    const startingFromFull =
+      prev.remainingPercent >= 100 &&
+      curr.remainingPercent < 100 &&
+      currIsFiveHourWindow &&
+      curr.tsMs - prev.tsMs <= MAX_GAP_MS;
     const resetChanged =
       !bothIdleFull &&
+      !startingFromFull &&
       prev.resetTimeMs !== null &&
       curr.resetTimeMs !== null &&
       Math.abs(curr.resetTimeMs - prev.resetTimeMs) > 60_000;
@@ -317,7 +327,7 @@ export function computeGroupDelta(
       rawRuns.push([curr]);
     } else {
       if (sessionChanged) hasSessionGap = true;
-      if (timeGap) {
+      if (timeGap && !bothIdleFull) {
         partialReasons.push('周期内存在采样间隔缺口');
       }
       rawRuns[rawRuns.length - 1].push(curr);
@@ -328,7 +338,22 @@ export function computeGroupDelta(
   if (hasSessionGap) partialReasons.push('采样期间服务重启或中断');
   if (hasAmbiguousJump) partialReasons.push('检测到重置时间异常回弹，仅分段展示');
 
-  const segments: CycleSegment[] = rawRuns.map((run, idx) => {
+  const segments: CycleSegment[] = rawRuns.map((rawRun, idx) => {
+    // Trim leading redundant idle 100% points so segment startMs marks the actual start of consumption.
+    let startIdx = 0;
+    if (
+      rawRun.length >= 2 &&
+      rawRun[0].remainingPercent >= 100 &&
+      rawRun[rawRun.length - 1].remainingPercent < 100
+    ) {
+      while (
+        startIdx + 1 < rawRun.length &&
+        rawRun[startIdx + 1].remainingPercent >= 100
+      ) {
+        startIdx++;
+      }
+    }
+    const run = startIdx > 0 ? rawRun.slice(startIdx) : rawRun;
     const first = run[0];
     const last = run[run.length - 1];
     // Consumed percentage points = startRemaining - endRemaining (positive = consumed, negative = restored)

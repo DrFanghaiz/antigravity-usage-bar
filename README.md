@@ -14,7 +14,7 @@
 
 1. **Usage Bar 顶层侧栏入口与详情面板（点击侧栏 `Usage Bar` 打开）**
    - 直接挂载于侧栏顶层，沿用 Antigravity 2.0 原生字体、配色与浅深主题变量。
-   - **概览 / 模型与会话 / 额度与采样 / 设置** 四分页布局：
+   - **概览 / 明细与采样 / 基准与设置** 三分页布局：
      - **核心指标卡**：本机额度估算（支持 `5h` 与 `周` 窗口）、累计 Token（含缓存命中率）、API 等值费用，每张卡片附带当前区间真实趋势折线图。
      - **近 32 周用量热力图**：按周对齐展示每日活跃度，支持切换 `Token / 请求 / 费用` 维度。
      - **实时剩余额度与模型分布**：展示官方共享额度池剩余百分比、重置倒计时、Token 构成与按模型占比；并在「模型与会话」页提供完整模型明细与合并子代理后的高消耗会话排行。
@@ -37,4 +37,4 @@ npm run package
 npm run install:local
 ```
 
-离线发布包位于 `dist/antigravity-usage-bar-v2.1.0.zip`（或最新 Release），解压至 `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\` 即可在 **Customizations → Plugins** 管理，点击 **Usage Bar** 展开详情页；卸载可执行 `npm run uninstall:local`。
+离线发布包位于 `dist/antigravity-usage-bar-v2.1.1.zip`（或最新 Release），解压至 `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\` 即可在 **Customizations → Plugins** 管理，点击 **Usage Bar** 展开详情页；卸载可执行 `npm run uninstall:local`。

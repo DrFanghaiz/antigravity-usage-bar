@@ -31,11 +31,22 @@ function fieldBytes(field, buf) {
   return Buffer.concat([encodeVarint((field << 3) | 2), encodeVarint(buf.length), buf]);
 }
 
-function buildStepMetadata(ms) {
+function buildStepMetadata(ms, stepUsage = null) {
   const sec = Math.floor(ms / 1000);
   const nano = Math.round((ms % 1000) * 1e6);
   const ts = Buffer.concat([fieldVarint(1, sec), fieldVarint(2, nano)]);
-  return fieldBytes(1, ts);
+  const parts = [fieldBytes(1, ts)];
+  if (stepUsage) {
+    const u = Buffer.concat([
+      fieldVarint(1, stepUsage.modelEnum),
+      fieldVarint(2, stepUsage.input),
+      fieldVarint(3, stepUsage.output),
+      fieldVarint(5, stepUsage.cache),
+      fieldBytes(7, Buffer.from(stepUsage.responseId)),
+    ]);
+    parts.push(fieldBytes(9, u));
+  }
+  return Buffer.concat(parts);
 }
 
 function buildGenMetadata({ stepIdx, modelName, input, cache, output, requestId }) {
@@ -165,6 +176,32 @@ test('estimateQuotaUsage computes direct dual-scale, indirect Google pool, and m
   assert.equal(heavyCarbon.isIndirect, true);
   assert.ok((heavyCarbon.maxPercent ?? 0) >= 29 && (heavyCarbon.maxPercent ?? 0) <= 31);
 
+  // 2c) High-cache-hit Neon session (97.7% cache) uses compute cost (API USD) instead of raw token count
+  const highCacheNeon = estimateQuotaUsage(
+    [
+      {
+        model: 'Gemini 4 Neon (High)',
+        requestCount: 53,
+        inputTokens: 432_000,
+        cacheReadTokens: 10_775_000,
+        outputTokens: 61_000,
+        thinkingTokens: 19_000,
+        totalTokens: 11_268_000, // 20.49% of 55M tokens, but only $3.8245 (12.73% of $30.04)
+        cacheHitPercent: 96.1,
+        apiEquivalentUsd: 3.8245,
+        pricingStatus: 'priced',
+        pricingSource: 'test',
+      },
+    ],
+    FALLBACK_MODELDIAL_ENTRIES,
+    'pro',
+    '5h',
+    true,
+  );
+  assert.equal(highCacheNeon.status, 'ok');
+  assert.ok((highCacheNeon.minPercent ?? 0) >= 12.5 && (highCacheNeon.maxPercent ?? 0) <= 13.0);
+  assert.ok((highCacheNeon.tokenPercent ?? 0) > 20);
+
   // 3) Mixed with unbenchmarked Claude Opus 5.5 => partial + isIncomplete
   const mixed = estimateQuotaUsage(
     [
@@ -268,9 +305,20 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     // Turn 0 starts at step 0 (step_type 14)
     insStep.run(0, 14, buildStepMetadata(t1));
     insStep.run(1, 15, buildStepMetadata(t1 + 1000));
-    // Turn 1 starts at step 5 (step_type 14)
+    // Turn 1 starts at step 5 (step_type 14), plus a compaction step (step_type 23) logged only in steps.metadata.f9
     insStep.run(5, 14, buildStepMetadata(t2));
     insStep.run(6, 15, buildStepMetadata(t2 + 1000));
+    insStep.run(
+      7,
+      23,
+      buildStepMetadata(t2 + 1500, {
+        modelEnum: 1525, // Gemini 4 Hydrogen (High)
+        input: 5_000,
+        cache: 495_000,
+        output: 5_000,
+        responseId: 'compact-resp-1',
+      }),
+    );
 
     insGen.run(1, buildGenMetadata({ stepIdx: 1, modelName: 'Gemini 4 Hydrogen (High)', input: 1_000_000, cache: 0, output: 100_000, requestId: 'req-1' }));
     // Duplicate requestId should deduplicate
@@ -295,19 +343,19 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     const reader = new LocalUsageReader(appDir);
     const rangeRes = reader.summarizeRange('custom', t1 - 1000, t2 + 10_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
     assert.equal(rangeRes.status, 'ok');
-    assert.equal(rangeRes.totalRequests, 3);
-    assert.equal(rangeRes.totalTokens, 2_200_000);
+    assert.equal(rangeRes.totalRequests, 4); // 2 primary gen + 1 compaction step + 1 subagent gen
+    assert.equal(rangeRes.totalTokens, 2_705_000);
     assert.equal(rangeRes.estimate.status, 'ok');
     assert.ok((rangeRes.estimate.minPercent ?? 0) > 0);
     assert.equal(rangeRes.estimate5h.windowKind, '5h');
     assert.equal(rangeRes.estimateWeekly.windowKind, 'weekly');
     assert.equal(rangeRes.topConversations.length, 1);
     assert.equal(rangeRes.topConversations[0].conversationId, 'conv-1');
-    assert.equal(rangeRes.topConversations[0].requestCount, 3);
+    assert.equal(rangeRes.topConversations[0].requestCount, 4);
     assert.equal(rangeRes.sparkline.length, 16);
-    assert.equal(rangeRes.sparkline.reduce((s, p) => s + p.totalTokens, 0), 2_200_000);
+    assert.equal(rangeRes.sparkline.reduce((s, p) => s + p.totalTokens, 0), 2_705_000);
     assert.ok(rangeRes.heatmapBuckets.length >= 218);
-    assert.ok(rangeRes.heatmapBuckets.some((b) => b.totalTokens >= 2_200_000));
+    assert.ok(rangeRes.heatmapBuckets.some((b) => b.totalTokens >= 2_705_000));
 
     // Multi-day custom range populates per-day dual-window estimates
     const multiDayRes = reader.summarizeRange('custom', t1 - 24 * 3600_000, t2 + 10_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
@@ -318,8 +366,8 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
 
     const convRes = reader.summarizeConversation('conv-1', FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both');
     assert.equal(convRes.status, 'ok');
-    assert.equal(convRes.requestCount, 3);
-    assert.equal(convRes.totalTokens, 2_200_000);
+    assert.equal(convRes.requestCount, 4);
+    assert.equal(convRes.totalTokens, 2_705_000);
     assert.equal(convRes.displayMode, 'both');
     assert.equal(convRes.estimate5h.windowKind, '5h');
     assert.equal(convRes.estimateWeekly.windowKind, 'weekly');
@@ -333,8 +381,8 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     assert.equal(turnsRes[0].estimate5h.windowKind, '5h');
     assert.equal(turnsRes[0].estimateWeekly.windowKind, 'weekly');
     assert.ok((turnsRes[0].estimate5h.minPercent ?? 0) > (turnsRes[0].estimateWeekly.minPercent ?? 0));
-    assert.equal(turnsRes[1].requestCount, 2); // primary + child subagent!
-    assert.equal(turnsRes[1].totalTokens, 1_100_000);
+    assert.equal(turnsRes[1].requestCount, 3); // primary + compaction step + child subagent!
+    assert.equal(turnsRes[1].totalTokens, 1_605_000);
 
     // Empty window with readable DB => zero
     const zeroRes = reader.summarizeRange('custom', t2 + 20_000, t2 + 30_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
