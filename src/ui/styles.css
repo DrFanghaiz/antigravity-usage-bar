@@ -319,6 +319,27 @@ select {
   font-weight: 500;
 }
 
+.day-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.day-filter-chip:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: var(--accent);
+}
+
 .filter-right {
   display: inline-flex;
   align-items: center;
@@ -605,6 +626,15 @@ select {
   font-variant-numeric: tabular-nums;
 }
 
+.heatmap-ticks {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-right: 16px;
+}
+
 .heatmap-legend {
   display: inline-flex;
   align-items: center;
@@ -647,14 +677,73 @@ select {
   border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
+}
+
+.quota-card-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.quota-ring-wrap {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.quota-ring {
+  width: 44px;
+  height: 44px;
+  display: block;
+}
+
+.quota-ring-track {
+  stroke: var(--bg-secondary);
+}
+
+.quota-ring-fill {
+  stroke: var(--success-color);
+  transition: stroke-dashoffset 220ms ease;
+}
+
+.quota-ring-fill.ok { stroke: var(--success-color); }
+.quota-ring-fill.warn { stroke: var(--warn-color); }
+.quota-ring-fill.critical { stroke: var(--danger-color); }
+
+.quota-ring-text {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.quota-ring-text.warn { color: var(--warn-color); }
+.quota-ring-text.critical { color: var(--danger-color); }
+
+.quota-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .quota-card-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
 }
 
 .quota-group-name {
@@ -665,37 +754,10 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
-
-.quota-pct {
-  font-size: 17px;
-  font-weight: 700;
-  line-height: 1.1;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.quota-pct.warn { color: var(--warn-color); }
-.quota-pct.critical { color: var(--danger-color); }
-
-.progress-track {
-  width: 100%;
-  height: 5px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-secondary);
-  overflow: hidden;
-}
-
-.progress-fill {
-  height: 100%;
-  border-radius: var(--radius-pill);
-  background: var(--success-color);
-  transition: width 180ms ease;
-}
-
-.progress-fill.warn { background: var(--warn-color); }
-.progress-fill.critical { background: var(--danger-color); }
 
 .quota-card-meta {
   display: flex;
@@ -817,6 +879,10 @@ select {
   padding-top: 4px;
 }
 
+.daily-chart.compact {
+  gap: 2px;
+}
+
 .day-col {
   display: flex;
   flex-direction: column;
@@ -856,6 +922,9 @@ select {
 
 .day-label {
   font-size: 10px;
+  min-height: 14px;
+  line-height: 14px;
+  white-space: nowrap;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -967,6 +1036,29 @@ select {
 
 .cell-muted {
   color: var(--text-muted);
+}
+
+.tbl-share-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+}
+
+.tbl-mini-bar {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-secondary);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.tbl-mini-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
 }
 
 /* Settings & Benchmark Layout */

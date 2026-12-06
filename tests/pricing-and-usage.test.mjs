@@ -366,6 +366,8 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
 
     const convRes = reader.summarizeConversation('conv-1', FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both');
     assert.equal(convRes.status, 'ok');
+    assert.equal(convRes.totalTurns, 2);
+    assert.deepEqual(convRes.turnStartStepIndices, [0, 5]);
     assert.equal(convRes.requestCount, 4);
     assert.equal(convRes.totalTokens, 2_705_000);
     assert.equal(convRes.displayMode, 'both');

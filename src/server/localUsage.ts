@@ -975,6 +975,7 @@ export class LocalUsageReader {
       status: records.length === 0 ? 'zero' : 'ok',
       unavailableReason: null,
       totalTurns: primary.userStepIndices.length,
+      turnStartStepIndices: [...primary.userStepIndices],
       requestCount: records.length,
       inputTokens: agg.inputTokens,
       cacheReadTokens: agg.cacheReadTokens,

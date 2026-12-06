@@ -327,8 +327,10 @@ export function createDashboardController(transport: DashboardTransport) {
   function renderQuotaCard(group: QuotaGroup, nowMs: number): string {
     const pct = group.remainingPercent;
     const tone = toneClass(pct);
-    const pctText = pct !== null ? `${pct}%` : '不可用';
+    const pctText = pct !== null ? `${pct}%` : '—';
     const fillWidth = pct !== null ? Math.max(0, Math.min(100, pct)) : 0;
+    const circumference = 113.097;
+    const dashOffset = circumference * (1 - fillWidth / 100);
     const resetText = fmtCountdown(group.resetTimeMs, nowMs);
     const isWeeklyCapped =
       group.resetTimeMs !== null &&
@@ -347,18 +349,25 @@ export function createDashboardController(transport: DashboardTransport) {
 
     return `
       <article class="quota-row-card" aria-label="${esc(group.label)}">
-        <div class="quota-card-head">
-          <div class="quota-group-name" title="${esc(group.label)}">${esc(group.label)} ${weeklyBadge}</div>
-          <div class="quota-pct ${tone}">${esc(pctText)}</div>
-        </div>
-        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}">
-          <div class="progress-fill ${tone}" style="width: ${fillWidth}%"></div>
-        </div>
-        <div class="quota-card-meta">
-          <span>${esc(resetText)}</span>
-          <button type="button" class="btn btn-ghost" data-action="toggle-group" data-group="${esc(group.key)}" aria-expanded="${isExpanded}">
-            ${group.models.length} 个模型 ${isExpanded ? '▴' : '▾'}
-          </button>
+        <div class="quota-card-main">
+          <div class="quota-ring-wrap" role="progressbar" aria-label="${esc(group.label)} 剩余 ${esc(pctText)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}">
+            <svg class="quota-ring" viewBox="0 0 44 44" aria-hidden="true">
+              <circle class="quota-ring-track" cx="22" cy="22" r="18" fill="none" stroke-width="4" />
+              <circle class="quota-ring-fill ${tone || 'ok'}" cx="22" cy="22" r="18" fill="none" stroke-width="4" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 22 22)" />
+            </svg>
+            <span class="quota-ring-text ${tone}">${esc(pctText)}</span>
+          </div>
+          <div class="quota-body">
+            <div class="quota-card-head">
+              <div class="quota-group-name" title="${esc(group.label)}">${esc(group.label)} ${weeklyBadge}</div>
+            </div>
+            <div class="quota-card-meta">
+              <span>${esc(resetText)}</span>
+              <button type="button" class="btn btn-ghost" data-action="toggle-group" data-group="${esc(group.key)}" aria-expanded="${isExpanded}">
+                ${group.models.length} 个模型 ${isExpanded ? '▴' : '▾'}
+              </button>
+            </div>
+          </div>
         </div>
         ${chips}
       </article>
@@ -416,16 +425,24 @@ export function createDashboardController(transport: DashboardTransport) {
   function renderDailyChart(buckets: DailyUsageBucket[]): string {
     if (buckets.length <= 1) return '';
     const maxTokens = Math.max(1, ...buckets.map((b) => b.totalTokens));
+    const isCompact = buckets.length > 10;
+    const step = isCompact ? Math.ceil(buckets.length / 6) : 1;
+    const minTailGap = Math.ceil(step / 2);
     return `
-      <div class="daily-chart" role="group" aria-label="每日用量柱状图">
+      <div class="daily-chart${isCompact ? ' compact' : ''}" role="group" aria-label="每日用量柱状图">
         ${buckets
-          .map((b) => {
+          .map((b, idx) => {
             const totalH = b.totalTokens > 0 ? Math.max(3, Math.round((b.totalTokens / maxTokens) * 42)) : 0;
             const cacheH = b.totalTokens > 0 ? Math.round((b.cacheReadTokens / b.totalTokens) * totalH) : 0;
             const inputH = b.totalTokens > 0 ? Math.round((b.inputTokens / b.totalTokens) * totalH) : 0;
             const outputH = Math.max(0, totalH - cacheH - inputH);
             const pressed = state.selectedDayKey === b.dateKey;
             const shortDay = b.dateKey.slice(5);
+            const showLabel =
+              !isCompact ||
+              idx === 0 ||
+              idx === buckets.length - 1 ||
+              (idx % step === 0 && buckets.length - 1 - idx >= minTailGap);
             return `
               <button type="button" class="day-col" data-action="select-day" data-day="${esc(b.dateKey)}" aria-pressed="${pressed}" title="${esc(b.dateKey)} / ${fmtTokens(b.totalTokens)} tokens">
                 <div class="day-bar-wrap">
@@ -435,7 +452,7 @@ export function createDashboardController(transport: DashboardTransport) {
                     <div class="comp-seg-output" style="height: ${outputH}px"></div>
                   </div>
                 </div>
-                <span class="day-label">${esc(shortDay)}</span>
+                ${showLabel ? `<span class="day-label">${esc(shortDay)}</span>` : '<span class="day-label" aria-hidden="true"></span>'}
               </button>
             `;
           })
@@ -507,7 +524,7 @@ export function createDashboardController(transport: DashboardTransport) {
         </div>
         <div class="heatmap-grid">${cellsHtml.join('')}</div>
         <div class="heatmap-axis">
-          <span>${esc(axisLabels.join('   '))}</span>
+          <div class="heatmap-ticks">${axisLabels.map((lbl) => `<span>${esc(lbl)}</span>`).join('')}</div>
           <div class="heatmap-legend">
             <span>少</span>
             <i class="legend-sq" style="background:var(--heat-0)"></i>
@@ -655,7 +672,7 @@ export function createDashboardController(transport: DashboardTransport) {
     const estSub1 = `${secondaryLabel}窗口 ${fmtEstimatePct(secondaryEst)} / ${planDisplayName(est.planKey)}`;
     const calSuffix =
       est.windowKind === '5h' && payload.calibration && Math.abs(payload.calibration.factor5h - 1) >= 0.02
-        ? ` · 校准 ×${payload.calibration.factor5h.toFixed(2)}`
+        ? ` / 校准 ×${payload.calibration.factor5h.toFixed(2)}`
         : '';
     const estSub2 =
       est.unbenchmarkedModels.length > 0
@@ -723,6 +740,9 @@ export function createDashboardController(transport: DashboardTransport) {
     const inRangeDayKeys = new Set(localUsage.dailyBuckets.map((b) => b.dateKey));
     const heatmapHtml = renderHeatmap(localUsage.heatmapBuckets ?? [], inRangeDayKeys);
 
+    const inPct = activeTotal > 0 ? Math.round((activeInput / activeTotal) * 100) : 0;
+    const cachePct = activeTotal > 0 ? Math.round((activeCache / activeTotal) * 100) : 0;
+    const outPct = activeTotal > 0 ? Math.max(0, 100 - inPct - cachePct) : 0;
     const compBarHtml =
       localUsage.status === 'ok' && activeTotal > 0
         ? `<div class="comp-bar" aria-label="Token 构成">
@@ -731,11 +751,18 @@ export function createDashboardController(transport: DashboardTransport) {
             <div class="comp-seg-output" style="width:${((activeOutput / activeTotal) * 100).toFixed(1)}%"></div>
           </div>
           <div class="legend-row">
-            <span class="legend-item"><i class="dot" style="background:var(--bar-input)"></i>输入 ${fmtTokens(activeInput)}</span>
-            <span class="legend-item"><i class="dot" style="background:var(--bar-cache)"></i>缓存 ${fmtTokens(activeCache)}</span>
-            <span class="legend-item"><i class="dot" style="background:var(--bar-output)"></i>输出 ${fmtTokens(activeOutput)}</span>
+            <span class="legend-item"><i class="dot" style="background:var(--bar-input)"></i>输入 ${fmtTokens(activeInput)} (${inPct}%)</span>
+            <span class="legend-item"><i class="dot" style="background:var(--bar-cache)"></i>缓存 ${fmtTokens(activeCache)} (${cachePct}%)</span>
+            <span class="legend-item"><i class="dot" style="background:var(--bar-output)"></i>输出 ${fmtTokens(activeOutput)} (${outPct}%)</span>
           </div>`
         : '<div class="empty-note">当前时间段暂无本地 Token 记录</div>';
+
+    const totalRangeTok = Math.max(1, localUsage.totalTokens);
+    const fmtSharePct = (tok: number): string => {
+      if (localUsage.totalTokens <= 0 || tok <= 0) return '0%';
+      const p = (tok / totalRangeTok) * 100;
+      return p >= 1 ? `${Math.round(p)}%` : '<1%';
+    };
 
     const topModelsBarsHtml =
       localUsage.models.length > 0
@@ -753,7 +780,7 @@ export function createDashboardController(transport: DashboardTransport) {
                   <div class="model-bar-item">
                     <div class="model-bar-top">
                       <span class="model-bar-name" title="${esc(m.model)}">${esc(m.model)}</span>
-                      <span class="model-bar-meta">${fmtTokens(m.totalTokens)} (${m.requestCount}次)${esc(usdPart)}</span>
+                      <span class="model-bar-meta">${fmtTokens(m.totalTokens)} (${fmtSharePct(m.totalTokens)} / ${m.requestCount}次)${esc(usdPart)}</span>
                     </div>
                     <div class="model-bar-track"><div class="model-bar-fill" style="width:${pctW}%"></div></div>
                   </div>
@@ -778,16 +805,17 @@ export function createDashboardController(transport: DashboardTransport) {
             </thead>
             <tbody>
               ${localUsage.models
-                .map(
-                  (m) => `<tr>
+                .map((m) => {
+                  const shareW = localUsage.totalTokens > 0 ? Math.max(2, Math.round((m.totalTokens / totalRangeTok) * 100)) : 0;
+                  return `<tr>
                     <td>${esc(m.model)}</td>
                     <td>${m.requestCount}</td>
                     <td>${fmtTokens(m.inputTokens)} / ${fmtTokens(m.cacheReadTokens)}${m.cacheHitPercent !== null ? ` (${m.cacheHitPercent}%)` : ''}</td>
                     <td>${fmtTokens(m.outputTokens)}</td>
-                    <td>${fmtTokens(m.totalTokens)}</td>
+                    <td><div class="tbl-share-cell"><span>${fmtTokens(m.totalTokens)}</span><span class="tbl-mini-bar" aria-hidden="true"><span class="tbl-mini-fill" style="width:${shareW}%"></span></span></div></td>
                     <td>${m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null ? fmtUsd(m.apiEquivalentUsd, 'ok') : '未计价'}</td>
-                  </tr>`,
-                )
+                  </tr>`;
+                })
                 .join('')}
             </tbody>
           </table></div>`
@@ -800,6 +828,7 @@ export function createDashboardController(transport: DashboardTransport) {
             <thead>
               <tr>
                 <th>会话 ID</th>
+                <th>最近活跃</th>
                 <th>请求</th>
                 <th>Token</th>
                 <th>5h 窗口估算</th>
@@ -812,6 +841,7 @@ export function createDashboardController(transport: DashboardTransport) {
                 .map(
                   (c) => `<tr>
                     <td title="${esc(c.conversationId)}">${esc(c.conversationId.slice(0, 10))}</td>
+                    <td class="cell-muted">${fmtShortDateTime(c.lastActivityMs)}</td>
                     <td>${c.requestCount}</td>
                     <td>${fmtTokens(c.totalTokens)}</td>
                     <td>${esc(fmtEstimatePct(c.estimate5h))}</td>
@@ -914,8 +944,6 @@ export function createDashboardController(transport: DashboardTransport) {
             <h2 class="card-title">模型用量明细</h2>
             <span class="card-sub">共 ${localUsage.models.length} 个模型 / ${localUsage.totalRequests} 次请求</span>
           </div>
-          ${compBarHtml}
-          ${renderDailyChart(localUsage.dailyBuckets)}
           ${fullModelTableHtml}
         </section>
         <section class="section-card" aria-label="高消耗会话排行">
@@ -970,7 +998,7 @@ export function createDashboardController(transport: DashboardTransport) {
               <div class="setting-row">
                 <div class="setting-info">
                   <label class="setting-label" for="ui-inline-mode-select">会话与单轮显示模式</label>
-                  <span class="setting-desc">控制聊天顶部徽章与回复用时旁的内联展示</span>
+                  <span class="setting-desc">控制聊天顶部徽章与回复底栏的内联展示</span>
                 </div>
                 <select id="ui-inline-mode-select" class="field-input setting-control">
                   <option value="both" ${(payload.preferences.inlineDisplayMode ?? 'both') === 'both' ? 'selected' : ''}>同时显示 (5h / 周)</option>
@@ -990,12 +1018,8 @@ export function createDashboardController(transport: DashboardTransport) {
               </div>
               <div class="status-kv-list">
                 <div class="status-kv-row">
-                  <span class="status-kv-key">当前版本</span>
-                  <span class="status-kv-val">v${esc(payload.pluginVersion)}</span>
-                </div>
-                <div class="status-kv-row">
-                  <span class="status-kv-key">GitHub 最新</span>
-                  <span class="status-kv-val">${upd?.latestVersion ? `v${esc(upd.latestVersion)}` : '—'}</span>
+                  <span class="status-kv-key">版本</span>
+                  <span class="status-kv-val">v${esc(payload.pluginVersion)}${upd?.latestVersion ? ` / 最新 v${esc(upd.latestVersion)}` : ''}</span>
                 </div>
                 <div class="status-kv-row">
                   <span class="status-kv-key">上次检测</span>
@@ -1021,7 +1045,7 @@ export function createDashboardController(transport: DashboardTransport) {
                 </div>
                 <div class="status-kv-row">
                   <span class="status-kv-key">ModelDial 基准</span>
-                  <span class="status-kv-val"><i class="status-dot ${payload.modelDial.status === 'live' ? 'ok' : 'neutral'}"></i><span>${esc(mdStateLabel)} / ${esc(fmtIsoLocal(payload.modelDial.lastSuccessAtIso))}</span></span>
+                  <span class="status-kv-val"><i class="status-dot ${payload.modelDial.status === 'live' ? 'ok' : 'neutral'}"></i><span>${esc(mdStateLabel)}</span></span>
                 </div>
                 ${
                   payload.cdpAttached !== undefined
@@ -1052,12 +1076,17 @@ export function createDashboardController(transport: DashboardTransport) {
       `;
     }
 
+    const clearDayPillHtml = selectedDay
+      ? `<button type="button" class="day-filter-chip" data-action="clear-day" title="点击清除单日筛选">已筛选 ${esc(selectedDay.dateKey.slice(5))} ×</button>`
+      : '';
+
     const filterSectionHtml =
       state.activeTab !== 'settings'
         ? `<div class="filter-bar">
             <div class="filter-left">
               <div class="pill-group" role="tablist" aria-label="统计周期">${presetPillsHtml}</div>
               <div class="account-chip">${acctHtml}</div>
+              ${clearDayPillHtml}
             </div>
             <div class="filter-right">
               <span>${fmtShortDateTime(payload.range.startMs)} → ${fmtShortDateTime(payload.range.endMs)}</span>
@@ -1131,6 +1160,9 @@ export function createDashboardController(transport: DashboardTransport) {
       } else if (action === 'select-day') {
         const dk = target.dataset.day || '';
         state.selectedDayKey = state.selectedDayKey === dk ? null : dk;
+        render();
+      } else if (action === 'clear-day') {
+        state.selectedDayKey = null;
         render();
       } else if (action === 'quick-mins') {
         const mins = Number(target.dataset.mins || '60');

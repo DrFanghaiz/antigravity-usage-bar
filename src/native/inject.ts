@@ -166,12 +166,15 @@ const CSS_TEXT = `
   display:inline-flex;align-items:center;gap:4px;
   white-space:nowrap;font-variant-numeric:tabular-nums;
   color:var(--muted-foreground,#71717A)!important;
-  font-size:12.5px;font-weight:400;line-height:1;
+  font-size:12px;font-weight:400;line-height:16px;
   flex-shrink:0;pointer-events:auto;
+}
+.${TURN_CLASS}-toolbar{
+  padding:0 4px;margin-left:2px;user-select:none;
 }
 .${TURN_FOOTER_CLASS}{
   display:flex;align-items:center;justify-content:flex-start;
-  margin-top:6px;line-height:1.2;
+  margin-top:6px;padding:0 8px;line-height:16px;
 }
 #${PAGE_HOST_ID}{
   position:fixed;z-index:45;display:none;flex-direction:column;
@@ -192,7 +195,19 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
   window.__antibarHash = bundleHash;
 
   let disposed = false;
+  let selfMutating = false;
   let rpcSeq = 0;
+
+  function withSelfMutation(fn: () => void): void {
+    selfMutating = true;
+    try {
+      fn();
+    } finally {
+      queueMicrotask(() => {
+        selfMutating = false;
+      });
+    }
+  }
   const pendingRpc = new Map<
     string,
     { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -397,33 +412,105 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     document.body.append(convPopEl);
   }
 
-  function mapResponsesToTurnIndices(totalTurns?: number): Array<{ resp: HTMLElement; turnIndex: number }> {
+  function resolveTurnFromStepIndex(stepIndex: number, starts?: number[]): number {
+    if (!starts || starts.length === 0 || !Number.isInteger(stepIndex) || stepIndex < 0) return -1;
+    for (let i = starts.length - 1; i >= 0; i--) {
+      if (stepIndex >= starts[i]) return i;
+    }
+    return -1;
+  }
+
+  function extractStepIndexForResp(resp: HTMLElement): number | null {
+    const stepEls = resp.querySelectorAll<HTMLElement>('[data-step-index]');
+    for (let i = stepEls.length - 1; i >= 0; i--) {
+      const n = Number(stepEls[i].getAttribute('data-step-index'));
+      if (Number.isInteger(n) && n >= 0) return n;
+    }
+    const own = Number(resp.getAttribute('data-step-index'));
+    if (Number.isInteger(own) && own >= 0) return own;
+    const prevUser = resp.previousElementSibling;
+    if (prevUser?.matches('[data-testid="user-message"][data-step-index]')) {
+      const u = Number(prevUser.getAttribute('data-step-index'));
+      if (Number.isInteger(u) && u >= 0) return u;
+    }
+    return null;
+  }
+
+  function mapResponsesToTurnIndices(
+    totalTurns?: number,
+    turnStartStepIndices?: number[],
+  ): Array<{ resp: HTMLElement; turnIndex: number }> {
     const userMsgs = [...document.querySelectorAll<HTMLElement>('[data-testid="user-message"]')];
     const responses = [...document.querySelectorAll<HTMLElement>('[data-testid="agent-response"]')];
-    if (userMsgs.length === 0) {
-      const base = totalTurns && totalTurns >= responses.length ? totalTurns - responses.length : 0;
-      return responses.map((resp, idx) => ({ resp, turnIndex: base + idx }));
-    }
-    const offset = totalTurns && totalTurns >= userMsgs.length ? totalTurns - userMsgs.length : 0;
-    return responses.map((resp, idx) => {
-      let uiMatch = -1;
+    const starts = turnStartStepIndices && turnStartStepIndices.length > 0 ? turnStartStepIndices : undefined;
+
+    const findUiMatch = (resp: HTMLElement): number => {
       for (let ui = userMsgs.length - 1; ui >= 0; ui--) {
         if (userMsgs[ui].compareDocumentPosition(resp) & Node.DOCUMENT_POSITION_FOLLOWING) {
-          uiMatch = ui;
-          break;
+          return ui;
         }
       }
-      if (uiMatch >= 0) {
-        return { resp, turnIndex: offset + uiMatch };
+      return -1;
+    };
+
+    const resolved: Array<{ resp: HTMLElement; uiMatch: number; turnIndex: number }> = responses.map((resp) => {
+      const uiMatch = findUiMatch(resp);
+      const stepIdx = starts ? extractStepIndexForResp(resp) : null;
+      const turnIndex = stepIdx !== null ? resolveTurnFromStepIndex(stepIdx, starts) : -1;
+      return { resp, uiMatch, turnIndex };
+    });
+
+    const knownTurnByUi = new Map<number, number>();
+    for (const item of resolved) {
+      if (item.turnIndex >= 0 && item.uiMatch >= 0 && !knownTurnByUi.has(item.uiMatch)) {
+        knownTurnByUi.set(item.uiMatch, item.turnIndex);
       }
-      // Response appears before the first visible user-message (e.g. previous turn truncated at top)
-      return { resp, turnIndex: offset > 0 ? offset - 1 : idx };
+    }
+
+    const offset = totalTurns && totalTurns >= userMsgs.length ? totalTurns - userMsgs.length : 0;
+    return resolved.map((item, idx) => {
+      if (item.turnIndex >= 0) {
+        return { resp: item.resp, turnIndex: item.turnIndex };
+      }
+      if (userMsgs.length === 0) {
+        const base = totalTurns && totalTurns >= responses.length ? totalTurns - responses.length : 0;
+        return { resp: item.resp, turnIndex: base + idx };
+      }
+      if (item.uiMatch >= 0) {
+        let anchorUi = -1;
+        let anchorTurn = -1;
+        for (const [ui, ti] of knownTurnByUi.entries()) {
+          if (Math.abs(ui - item.uiMatch) < Math.abs(anchorUi - item.uiMatch) || anchorUi < 0) {
+            anchorUi = ui;
+            anchorTurn = ti;
+          }
+        }
+        if (anchorUi >= 0) {
+          return { resp: item.resp, turnIndex: Math.max(0, anchorTurn + (item.uiMatch - anchorUi)) };
+        }
+        return { resp: item.resp, turnIndex: offset + item.uiMatch };
+      }
+      return { resp: item.resp, turnIndex: offset > 0 ? offset - 1 : idx };
     });
   }
 
   function isTurnRunning(resp: HTMLElement): boolean {
     const h6Text = resp.querySelector('h6')?.textContent?.trim() ?? '';
     return /正在执行|Working|Generating|Thinking/i.test(h6Text);
+  }
+
+  function findResponseToolbarRow(resp: HTMLElement): HTMLElement | null {
+    const scope = resp.parentElement;
+    if (!scope) return null;
+    const toolbar = scope.querySelector<HTMLElement>('[data-testid="cascade-system-message-toolbar"]');
+    if (!toolbar) return null;
+    const row =
+      [...toolbar.children].find(
+        (el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.querySelector('button')),
+      ) ?? null;
+    if (!row) return null;
+    const r = row.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? row : null;
   }
 
   async function refreshConversationAndTurns(): Promise<void> {
@@ -447,7 +534,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       if (disposed || activeConversationId() !== cid) return;
       state.convSummary = conv;
 
-      const mapped = mapResponsesToTurnIndices(conv.totalTurns);
+      const mapped = mapResponsesToTurnIndices(conv.totalTurns, conv.turnStartStepIndices);
       const indices = Array.from(new Set(mapped.map((m) => m.turnIndex).filter((n) => n >= 0)));
       const turns = indices.length
         ? await rpc<TurnUsageSummary[]>('turns', { conversationId: cid, turnIndices: indices })
@@ -456,8 +543,10 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       for (const t of turns) {
         state.turnMap.set(t.turnIndex, t);
       }
-      renderConvBadge();
-      renderTurns();
+      withSelfMutation(() => {
+        renderConvBadge();
+        renderTurns();
+      });
     } catch {
       // Ignore transient RPC error during navigation
     }
@@ -572,40 +661,21 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
   }
 
   function renderTurns(): void {
-    const mapped = mapResponsesToTurnIndices(state.convSummary?.totalTurns);
+    const mapped = mapResponsesToTurnIndices(state.convSummary?.totalTurns, state.convSummary?.turnStartStepIndices);
 
     type TurnCandidate = {
       resp: HTMLElement;
       turnIndex: number;
-      trigger: HTMLElement | null;
-      parent: HTMLElement | null;
-      ptCompletion: HTMLElement | null;
+      toolbarRow: HTMLElement | null;
       running: boolean;
     };
 
     const byTurn = new Map<number, TurnCandidate[]>();
     const ordered: TurnCandidate[] = mapped.map(({ resp, turnIndex }) => {
-      const visibleTriggers = [...resp.querySelectorAll<HTMLElement>('[data-testid="worked-for-collapsible"]')].filter(
-        (el) => {
-          const r = el.getBoundingClientRect();
-          return Boolean(el.parentElement && r.width > 0 && r.height > 0);
-        },
-      );
-      const trigger = visibleTriggers.length > 0 ? visibleTriggers[visibleTriggers.length - 1] : null;
-      const parent = trigger?.parentElement ?? null;
-      const ptCompletion = resp.querySelector<HTMLElement>('[data-agy-powertools-root="completion"]');
-      const ptRect = ptCompletion?.getBoundingClientRect();
-      const validPt =
-        ptCompletion && ptRect && ptRect.width > 0 && ptRect.height > 0 && ptCompletion.textContent?.trim()
-          ? ptCompletion
-          : null;
-
       const cand: TurnCandidate = {
         resp,
         turnIndex,
-        trigger,
-        parent: trigger ? parent : null,
-        ptCompletion: validPt,
+        toolbarRow: findResponseToolbarRow(resp),
         running: isTurnRunning(resp),
       };
       const arr = byTurn.get(turnIndex);
@@ -614,17 +684,12 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       return cand;
     });
 
-    // Pick exactly ONE canonical anchor per turnIndex so split-block turns never duplicate estimates
+    // Pick exactly ONE canonical anchor per turnIndex, preferring Antigravity's native bottom response toolbar
     const canonicalRespByTurn = new Map<number, HTMLElement>();
     for (const [ti, group] of byTurn.entries()) {
-      const withTrig = group.filter((c) => c.trigger && c.parent);
-      if (withTrig.length > 0) {
-        canonicalRespByTurn.set(ti, withTrig[withTrig.length - 1].resp);
-        continue;
-      }
-      const withPt = group.filter((c) => c.ptCompletion);
-      if (withPt.length > 0) {
-        canonicalRespByTurn.set(ti, withPt[withPt.length - 1].resp);
+      const withToolbar = group.filter((c) => c.toolbarRow);
+      if (withToolbar.length > 0) {
+        canonicalRespByTurn.set(ti, withToolbar[withToolbar.length - 1].resp);
         continue;
       }
       if (!group.some((c) => c.running)) {
@@ -632,65 +697,63 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       }
     }
 
-    for (const { resp, turnIndex, trigger, parent, ptCompletion, running } of ordered) {
+    const activeToolbars = new Set<HTMLElement>();
+
+    for (const { resp, turnIndex, toolbarRow, running } of ordered) {
+      // Remove any legacy inline/collapsible nodes inside agent-response
+      resp.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`).forEach((el) => {
+        if (!el.closest(`.${TURN_FOOTER_CLASS}`)) el.remove();
+      });
       const existingFooter = resp.querySelector<HTMLElement>(`.${TURN_FOOTER_CLASS}`);
-      const allExisting = [...resp.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)];
-      const existing = allExisting[0] ?? null;
-      for (let i = 1; i < allExisting.length; i++) {
-        allExisting[i].remove();
-      }
 
       if (canonicalRespByTurn.get(turnIndex) !== resp) {
         existingFooter?.remove();
-        existing?.remove();
         continue;
       }
 
       const t = state.turnMap.get(turnIndex);
+      if (!t || t.status === 'unavailable' || t.requestCount === 0) {
+        existingFooter?.remove();
+        continue;
+      }
+
+      const mode: InlineDisplayMode = t.displayMode ?? state.convSummary?.displayMode ?? 'both';
+      const est5h = t.estimate5h ?? t.estimate;
+      const estWeekly = t.estimateWeekly ?? t.estimate;
+      if (t.status !== 'zero' && est5h.status === 'unavailable' && estWeekly.status === 'unavailable') {
+        existingFooter?.remove();
+        continue;
+      }
+
+      let text: string;
+      let title: string;
+      if (t.status === 'zero') {
+        text = formatInlineEstimate(mode, est5h, estWeekly);
+        title = '该轮无 Token 消耗';
+      } else {
+        const partial = (mode === '5h' ? est5h.isIncomplete : mode === 'weekly' ? estWeekly.isIncomplete : est5h.isIncomplete || estWeekly.isIncomplete) ? ' (部分)' : '';
+        text = `${formatInlineEstimate(mode, est5h, estWeekly)}${partial}`;
+        title = `本轮整轮估算 | 5h 窗口 ${fmtEstimate(est5h, true)} | 周额度 ${fmtEstimate(estWeekly, true)} | ${fmtCompactTokens(t.totalTokens)} | ${fmtUsd(t.apiEquivalentUsd, t.apiEquivalentStatus)} (${planLabel(est5h.planKey)})`;
+      }
+
       let label: HTMLElement;
-
-      if (trigger && parent) {
+      if (toolbarRow) {
         existingFooter?.remove();
-        const parentStyle = getComputedStyle(parent);
-        const isFlexRow = parentStyle.display.includes('flex');
-        const stepChip = parent.querySelector<HTMLElement>('[data-testid="step-plan-chip"]');
-
-        label = existing ?? document.createElement('span');
-        label.className = TURN_CLASS;
+        activeToolbars.add(toolbarRow);
+        const existingToolbarLabels = [...toolbarRow.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)];
+        label = existingToolbarLabels[0] ?? document.createElement('span');
+        for (let i = 1; i < existingToolbarLabels.length; i++) existingToolbarLabels[i].remove();
+        label.className = `${TURN_CLASS} ${TURN_CLASS}-toolbar`;
         label.setAttribute('data-antibar-root', 'turn-est');
-
-        if (isFlexRow) {
-          label.style.marginLeft = '12px';
-          label.style.marginRight = '0';
-          const anchor = stepChip ?? trigger;
-          if (label.parentElement !== parent || label.previousElementSibling !== anchor) {
-            anchor.after(label);
-          }
-        } else {
-          label.style.marginLeft = '8px';
-          label.style.marginRight = '0';
-          if (label.parentElement !== trigger) {
-            trigger.append(label);
-          }
-        }
-        label.style.fontFamily = getComputedStyle(trigger).fontFamily;
-      } else if (ptCompletion) {
-        existingFooter?.remove();
-        label = existing && existing.parentElement === ptCompletion ? existing : document.createElement('span');
-        label.className = TURN_CLASS;
-        label.setAttribute('data-antibar-root', 'turn-est');
-        label.style.marginLeft = '10px';
-        label.style.marginRight = '0';
-        const ptCs = getComputedStyle(ptCompletion);
-        label.style.fontFamily = ptCs.fontFamily;
-        label.style.fontSize = ptCs.fontSize;
-        if (label.parentElement !== ptCompletion) {
-          ptCompletion.append(label);
+        label.style.marginLeft = '';
+        label.style.fontFamily = '';
+        label.style.fontSize = '';
+        if (label.parentElement !== toolbarRow || toolbarRow.lastElementChild !== label) {
+          toolbarRow.append(label);
         }
       } else {
-        if (running || !t || t.status === 'unavailable' || t.requestCount === 0) {
+        if (running) {
           existingFooter?.remove();
-          existing?.remove();
           continue;
         }
         let footer = existingFooter;
@@ -702,7 +765,9 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         } else if (footer.parentElement !== resp || resp.lastElementChild !== footer) {
           resp.append(footer);
         }
-        label = existing && existing.parentElement === footer ? existing : document.createElement('span');
+        const existingFooterLabels = [...footer.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)];
+        label = existingFooterLabels[0] ?? document.createElement('span');
+        for (let i = 1; i < existingFooterLabels.length; i++) existingFooterLabels[i].remove();
         label.className = TURN_CLASS;
         label.setAttribute('data-antibar-root', 'turn-est');
         label.style.marginLeft = '0';
@@ -712,26 +777,17 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         }
       }
 
-      if (!t) {
-        label.textContent = '估算中';
-        continue;
+      label.textContent = text;
+      label.title = title;
+    }
+
+    // Sweep stale labels on any response toolbars no longer paired with an active turn
+    for (const tb of document.querySelectorAll<HTMLElement>('[data-testid="cascade-system-message-toolbar"]')) {
+      for (const el of tb.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)) {
+        if (!el.parentElement || !activeToolbars.has(el.parentElement)) {
+          el.remove();
+        }
       }
-      const mode: InlineDisplayMode = t.displayMode ?? state.convSummary?.displayMode ?? 'both';
-      const est5h = t.estimate5h ?? t.estimate;
-      const estWeekly = t.estimateWeekly ?? t.estimate;
-      if (t.status === 'zero') {
-        label.textContent = formatInlineEstimate(mode, est5h, estWeekly);
-        label.title = '该轮无 Token 消耗';
-        continue;
-      }
-      if (est5h.status === 'unavailable' && estWeekly.status === 'unavailable') {
-        label.textContent = '估算不可用';
-        label.title = est5h.basisNote;
-        continue;
-      }
-      const partial = (mode === '5h' ? est5h.isIncomplete : mode === 'weekly' ? estWeekly.isIncomplete : est5h.isIncomplete || estWeekly.isIncomplete) ? ' (部分)' : '';
-      label.textContent = `${formatInlineEstimate(mode, est5h, estWeekly)}${partial}`;
-      label.title = `5h 窗口 ${fmtEstimate(est5h, true)} | 周额度 ${fmtEstimate(estWeekly, true)} | ${fmtCompactTokens(t.totalTokens)} | ${fmtUsd(t.apiEquivalentUsd, t.apiEquivalentStatus)} (${planLabel(est5h.planKey)})`;
     }
   }
 
@@ -818,9 +874,16 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
   };
 
   const observer = new MutationObserver((records) => {
+    if (selfMutating) return;
     for (const r of records) {
       const el = r.target as HTMLElement | null;
       if (el?.closest?.('[data-antibar-root]')) continue;
+      const onlySelfNodes =
+        [...r.addedNodes, ...r.removedNodes].length > 0 &&
+        [...r.addedNodes, ...r.removedNodes].every(
+          (n) => n instanceof HTMLElement && Boolean(n.closest('[data-antibar-root]') || n.hasAttribute('data-antibar-root')),
+        );
+      if (onlySelfNodes) continue;
       scheduleScan();
       break;
     }

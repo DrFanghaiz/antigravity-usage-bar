@@ -221,6 +221,7 @@ export interface ConversationUsageSummary {
   status: 'ok' | 'zero' | 'unavailable';
   unavailableReason: string | null;
   totalTurns?: number;
+  turnStartStepIndices?: number[];
   requestCount: number;
   inputTokens: number;
   cacheReadTokens: number;
