@@ -20,7 +20,7 @@ import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
 import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.2.0';
+export const PLUGIN_VERSION = '2.2.1';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
 
 export class UsageCore {
@@ -322,6 +322,8 @@ export class UsageCore {
 
   async getSidebarStatus(): Promise<SidebarQuotaSummary> {
     const quota = await this.getQuota(false);
+    void this.updater.checkIfNeeded(false);
+    const upd = this.updater.snapshot();
     const { accountHash, preferences } = this.resolveEffectivePlanAndWindow();
     const lowThreshold = preferences.lowQuotaThreshold ?? 20;
     const nowMs = Date.now();
@@ -348,6 +350,10 @@ export class UsageCore {
       lowQuotaThreshold: lowThreshold,
       isLow,
       locale: preferences.locale ?? 'auto',
+      update: {
+        hasUpdate: Boolean(upd.hasUpdate && upd.latestVersion),
+        latestVersion: upd.latestVersion,
+      },
       groups: quota.groups.map((g) => {
         const b = burns[g.key];
         return {

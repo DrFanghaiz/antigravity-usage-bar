@@ -12,6 +12,7 @@ import {
   UpdateManager,
   verifyBufferSha256,
 } from '../.test-dist/server/updater.js';
+import { PLUGIN_VERSION, UsageCore } from '../.test-dist/server/usageCore.js';
 
 test('normalizeVersion strips leading v and whitespace', () => {
   assert.equal(normalizeVersion('v2.1.0'), '2.1.0');
@@ -152,6 +153,52 @@ test('parseChecksumText, verifyBufferSha256, and UpdateManager SHA-256 verificat
     assert.ok(res.message?.includes('SHA-256'), `expected SHA-256 error message, got: ${res.message}`);
     assert.equal(existsSync(join(installDir, 'marker.txt')), true);
     assert.equal(readFileSync(join(installDir, 'marker.txt'), 'utf8'), 'v2.1.0-intact');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UsageCore.getSidebarStatus exposes cached update availability and clears when up to date', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-sidebar-upd-'));
+  try {
+    const dataHasUpd = join(dir, 'has-upd');
+    const dataUpToDate = join(dir, 'up-to-date');
+    const appDir = join(dir, 'app');
+    mkdirSync(dataHasUpd, { recursive: true });
+    mkdirSync(dataUpToDate, { recursive: true });
+    mkdirSync(appDir, { recursive: true });
+
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(dataHasUpd, 'update-state.json'),
+      JSON.stringify({
+        status: 'update_available',
+        currentVersion: PLUGIN_VERSION,
+        latestVersion: '9.9.9',
+        hasUpdate: true,
+        checkedAtIso: nowIso,
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(dataUpToDate, 'update-state.json'),
+      JSON.stringify({
+        status: 'up_to_date',
+        currentVersion: PLUGIN_VERSION,
+        latestVersion: PLUGIN_VERSION,
+        hasUpdate: false,
+        checkedAtIso: nowIso,
+      }),
+      'utf8',
+    );
+
+    const coreWithUpd = new UsageCore(dataHasUpd, appDir);
+    const s1 = await coreWithUpd.getSidebarStatus();
+    assert.deepEqual(s1.update, { hasUpdate: true, latestVersion: '9.9.9' });
+
+    const coreUpToDate = new UsageCore(dataUpToDate, appDir);
+    const s2 = await coreUpToDate.getSidebarStatus();
+    assert.deepEqual(s2.update, { hasUpdate: false, latestVersion: PLUGIN_VERSION });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

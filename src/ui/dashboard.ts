@@ -318,9 +318,18 @@ function renderSparkline(points: SparklinePoint[], accessor: (p: SparklinePoint)
 
 export function createDashboardController(transport: DashboardTransport) {
   const nowInitial = Date.now();
+  let initialTab: DashboardTab = 'overview';
+  try {
+    const tabParam = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('tab') : null;
+    if (tabParam === 'overview' || tabParam === 'details' || tabParam === 'settings') {
+      initialTab = tabParam;
+    }
+  } catch {
+    // Ignore invalid query string
+  }
   const state: UiState = {
     payload: null,
-    activeTab: 'overview',
+    activeTab: initialTab,
     heatmapMetric: 'tokens',
     preset: 'today',
     customStartInput: toDatetimeLocalValue(nowInitial - 60 * 60 * 1000),
@@ -1664,6 +1673,12 @@ export function createDashboardController(transport: DashboardTransport) {
     getState: () => state,
     applyPayload,
     triggerRefresh,
+    setTab: (tab: DashboardTab) => {
+      if (state.activeTab !== tab) {
+        state.activeTab = tab;
+        render();
+      }
+    },
     setLoading: (loading: boolean) => {
       state.loading = loading;
       render();

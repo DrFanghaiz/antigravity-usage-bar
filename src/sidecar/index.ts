@@ -102,6 +102,12 @@ async function startSidecar(): Promise<void> {
 
   const cdpHost = startCdpHost(core, findBinFile('native-inject.js'), getWebUiUrl);
   core.setCdpStatusProvider(() => cdpHost.isAttached());
+  void core
+    .checkUpdate(false)
+    .then((u) => {
+      if (u.hasUpdate) cdpHost.notifyRefresh();
+    })
+    .catch(() => {});
 
   writeFileSync(
     join(dataDir, 'sidecar-check.json'),
@@ -127,6 +133,12 @@ async function startSidecar(): Promise<void> {
   const sampleTimer = setInterval(() => {
     void core.getQuota(true);
     void core.syncModelDial(false);
+    void core
+      .checkUpdate(false)
+      .then((u) => {
+        if (u.hasUpdate) cdpHost.notifyRefresh();
+      })
+      .catch(() => {});
   }, BACKGROUND_SAMPLE_MS);
   sampleTimer.unref();
 
@@ -209,6 +221,7 @@ async function startSidecar(): Promise<void> {
     }
     if (req.method === 'POST' && path === '/update/check') {
       const upd = await core.checkUpdate(true);
+      cdpHost.notifyRefresh();
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(upd));
       return true;

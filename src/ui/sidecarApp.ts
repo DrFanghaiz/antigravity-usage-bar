@@ -95,4 +95,12 @@ const controller = createDashboardController({
 
 syncSidecarTheme();
 controller.mount();
+window.addEventListener('message', (event) => {
+  if (event.source !== window.parent) return;
+  const data = event.data as { type?: unknown; tab?: unknown } | null;
+  if (!data || typeof data !== 'object' || data.type !== 'antibar:set-tab') return;
+  if (data.tab === 'overview' || data.tab === 'details' || data.tab === 'settings') {
+    controller.setTab(data.tab);
+  }
+});
 void controller.triggerRefresh(true);

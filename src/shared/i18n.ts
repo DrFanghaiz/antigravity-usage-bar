@@ -126,6 +126,9 @@ const MESSAGES = {
     etaSuffix: '耗尽',
     lowQuotaAlert: '低额度预警',
     bothMode: '双显',
+    sideUpdateBadge: '更新',
+    sideUpdateTipPrefix: '发现新版本',
+    sideUpdateTipAction: '点击前往设置更新',
   },
   en: {
     tabOverview: 'Overview',
@@ -244,6 +247,9 @@ const MESSAGES = {
     etaSuffix: 'left',
     lowQuotaAlert: 'Low Quota',
     bothMode: 'Both',
+    sideUpdateBadge: 'New',
+    sideUpdateTipPrefix: 'Update',
+    sideUpdateTipAction: 'Click to open Settings',
   },
 } as const;
 

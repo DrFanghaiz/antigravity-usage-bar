@@ -304,6 +304,10 @@ export interface SidebarQuotaSummary {
   lowQuotaThreshold: number;
   isLow: boolean;
   locale: UiLocale;
+  update?: {
+    hasUpdate: boolean;
+    latestVersion: string | null;
+  };
   groups: Array<{
     key: string;
     label: string;

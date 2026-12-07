@@ -42,7 +42,7 @@
 | **概览看板** | 左侧栏 **Usage Bar → 概览** | 本机额度估算（`5h` / `周`）、累计 Token（含缓存命中率）与 API 等值费用卡片 + 实时趋势折线图；近 32 周每日热力图（支持 `Token / 请求 / 费用` 切换与点击单日下钻）；**环形剩余额度仪表**、倒计时、实时消耗速率与耗尽 ETA；顶栏支持 **Markdown / CSV / JSON** 报表导出 |
 | **明细与采样** | 左侧栏 **Usage Bar → 明细与采样** | 分模型输入/缓存/输出明细与总占比微条；自动合并子代理后的**高消耗会话排行**（展示可读会话标题与最近活跃时间，支持点击直达对话）；基于官方 `GetUserStatus` 的**账号采样变化**、跨重置自动分段与**额度历史阶梯折线图** |
 | **基准与设置** | 左侧栏 **Usage Bar → 基准与设置** | 支持 `AI Pro` / `AI Ultra 5×` / `AI Ultra 20×`（自动识别或手动指定）、低额度预警阈值（`关闭 / 10% / 20% / 30%`）、中英界面语言（`自动 / 中文 / English`）、主窗口与内联展示模式切换；**ModelDial 套餐基准表**与在线同步；**全池/周窗口自校准明细日志与一键重置**；**内置 GitHub Release 检测更新、SHA-256 校验、失败自动回滚与 CDP 启动引导** |
-| **侧栏与顶栏胶囊** | 左侧栏入口与会话面包屑右侧 | 左侧栏 `Usage Bar` 入口右侧实时显示最低池剩余百分比徽章与悬停多池详情；会话顶部胶囊实时展示 `5h / 周` 估算并在低额度时变色预警，点击弹出双窗口分布详情卡并支持 **`5h` / `周` / `双显`** 即时切换 |
+| **侧栏与顶栏胶囊** | 左侧栏入口与会话面包屑右侧 | 左侧栏 `Usage Bar` 入口右侧实时显示最低池剩余百分比徽章与悬停多池详情，检测到新版本时旁挂“更新”可点击胶囊直达设置页；会话顶部胶囊实时展示 `5h / 周` 估算并在低额度时变色预警，点击弹出双窗口分布详情卡并支持 **`5h` / `周` / `双显`** 即时切换 |
 | **单轮底栏与浮层** | 每轮回复底部原生操作栏 | 统一挂载于回复底栏（`复制 / 赞 / 踩 / 时间` 同行右侧），精准覆盖单段工具链、多段进度汇报、纯文本直答与气泡模式，通过 `data-step-index` 免疫虚拟滚动偏移；点击底栏按钮可弹出本轮完整明细浮层（Token、缓存命中率、子代理占比、API 等值与分模型消耗） |
 | **故障降级与隔离** | 全插件生命周期 | 采样、偏好与校准参数按**账号哈希**严格隔离；读取失败仅保留同账号上次成功快照并标为“数据已过期”；退出登录立即清空旧账号状态 |
 
@@ -98,7 +98,7 @@
 <details>
 <summary><strong>方式 B：手动下载离线 ZIP 安装（推荐人工操作，无需 Node 构建）</strong></summary>
 
-1. 前往 [GitHub Releases](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) 下载最新版 **`antigravity-usage-bar-v2.2.0.zip`**。
+1. 前往 [GitHub Releases](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) 下载最新版 **`antigravity-usage-bar-v2.2.1.zip`**。
 2. 将压缩包完整解压至以下目录（若目录已存在可直接覆盖）：
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\
@@ -156,7 +156,7 @@ npm run install:local
 
 ```powershell
 npm install            # 安装依赖
-npm test               # TypeScript 类型检查 + 16 项单元测试
+npm test               # TypeScript 类型检查 + 17 项单元测试
 npm run build          # 编译打包插件产物至 dist/antigravity-usage-bar/
 npm run package        # 生成离线分发 ZIP（含 SHA-256 校验输出）
 npm run install:local  # 安装 / 覆盖到本机 Antigravity 插件目录
@@ -178,7 +178,7 @@ npm run uninstall:local # 从本机移除插件目录
 │   ├── shared/                     # 共享数据结构、类型定义与中英国际化文案
 │   ├── sidecar/                    # Sidecar HTTP + Web UI + CDP Host 守护进程
 │   └── ui/                         # Usage Bar 三分页可视化面板与样式表
-└── tests/                          # Node 内置 test runner 单元测试（16/16）
+└── tests/                          # Node 内置 test runner 单元测试（17/17）
 ```
 
 </details>

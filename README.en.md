@@ -42,7 +42,7 @@
 | **Overview Dashboard** | Sidebar **Usage Bar → Overview** | Local quota burn estimate (`5h` & `weekly`), cumulative tokens with cache-hit ratio, API equivalent USD, and sparklines; 32-week activity heatmap (`Tokens / Requests / Cost` + single-day drill-down); **SVG ring-gauge quota pools**, reset countdowns, burn rate (`pp/h`) & depletion ETA; top-bar **Markdown / CSV / JSON** report export |
 | **Details & Sampling** | Sidebar **Usage Bar → Details** | Full per-model breakdown (uncached input, cache read, output, inline share bar); **high-usage conversation ranking** resolving human-readable titles from `conversation_summaries.db` with click-to-jump navigation; **`GetUserStatus` sampling deltas**, cross-reset segments & **SVG quota history step-line chart** |
 | **Benchmarks & Settings** | Sidebar **Usage Bar → Settings** | Plan selector (`AI Pro`, `AI Ultra 5×`, `AI Ultra 20×`, or auto-detect), low-quota alert threshold (`Off / 10% / 20% / 30%`), UI language (`Auto / 中文 / English`), primary window & inline display preferences; **ModelDial benchmark table** & sync; **multi-pool & weekly self-calibration log + reset**; **SHA-256 verified GitHub updater with auto-rollback & inline CDP flag guide** |
-| **Sidebar Badge & Pill** | Sidebar entry & breadcrumb bar | Live minimum remaining % pill inside the sidebar **Usage Bar** entry with multi-pool hover ETA tooltip; active-chat header pill showing live `5h / Weekly` burn with low-quota color highlights and click-to-open **`5h` / `Weekly` / `Both`** breakdown popover |
+| **Sidebar Badge & Pill** | Sidebar entry & breadcrumb bar | Live minimum remaining % pill inside the sidebar **Usage Bar** entry with multi-pool hover ETA tooltip, plus a clickable **Update / New** pill when a newer Release is available (jumps straight to Settings); active-chat header pill showing live `5h / Weekly` burn with low-quota color highlights and click-to-open **`5h` / `Weekly` / `Both`** breakdown popover |
 | **Per-Turn Button & Card** | Reply bottom toolbar | Anchored cleanly inside Antigravity's native `[data-testid="cascade-system-message-toolbar"]` across single-step, multi-progress, direct text, and bubble-mode replies via `[data-step-index]`; clicking any turn estimate opens `#antibar-turn-popover` with tokens, cache hit rate, subagent share, API cost & model split |
 | **Isolation & Failover** | Plugin lifecycle | Samples, preferences, and calibration factors are strictly keyed by **account hash**; read errors fall back only to same-account cached snapshots ("Stale"), and signing out clears previous account views immediately |
 
@@ -98,7 +98,7 @@ Please install Antigravity Usage Bar from https://github.com/DrFanghaiz/antigrav
 <details>
 <summary><strong>Option B: Manual Offline ZIP Install (No Build Tools Required)</strong></summary>
 
-1. Download **`antigravity-usage-bar-v2.2.0.zip`** from the [latest GitHub Release](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest).
+1. Download **`antigravity-usage-bar-v2.2.1.zip`** from the [latest GitHub Release](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest).
 2. Extract the archive contents directly into:
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\
@@ -154,7 +154,7 @@ npm run install:local
 
 ```powershell
 npm install            # Install dependencies
-npm test               # TypeScript check + 16 unit tests (node:test)
+npm test               # TypeScript check + 17 unit tests (node:test)
 npm run build          # Bundle MCP server, sidecar, native injector & UI to dist/
 npm run package        # Build release ZIP + SHA-256 digest
 npm run install:local  # Deploy locally to %USERPROFILE%\.gemini\config\plugins\
@@ -176,7 +176,7 @@ npm run uninstall:local # Remove local plugin installation
 │   ├── shared/                     # Shared TypeScript contracts & zh/en localization
 │   ├── sidecar/                    # Local HTTP sidecar, dashboard host & CDP bridge
 │   └── ui/                         # 3-tab dashboard controller, styling & web bundles
-└── tests/                          # Unit tests (16/16 passing)
+└── tests/                          # Unit tests (17/17 passing)
 ```
 
 </details>

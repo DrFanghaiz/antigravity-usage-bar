@@ -144,8 +144,27 @@ const CSS_TEXT = `
   color:#B91C1C;
 }
 .ab-conv-pill.is-critical .ab-conv-dot{background:#DC2626}
-.ab-side-quota{
+.ab-side-badges{
   margin-left:auto;display:inline-flex;align-items:center;gap:4px;
+  flex:none;min-width:0;
+}
+.ab-side-update{
+  display:inline-flex;align-items:center;gap:3px;
+  font-size:10.5px;font-weight:600;line-height:1;
+  padding:2px 6px;border-radius:999px;flex:none;
+  color:var(--primary,#2F75C3);
+  background:color-mix(in srgb,var(--primary,#2F75C3) 14%,transparent);
+  border:1px solid color-mix(in srgb,var(--primary,#2F75C3) 26%,transparent);
+  cursor:pointer;white-space:nowrap;
+  transition:background 120ms ease,border-color 120ms ease;
+}
+.ab-side-update:hover{
+  background:color-mix(in srgb,var(--primary,#2F75C3) 22%,transparent);
+  border-color:color-mix(in srgb,var(--primary,#2F75C3) 40%,transparent);
+}
+.ab-side-update[hidden]{display:none}
+.ab-side-quota{
+  display:inline-flex;align-items:center;gap:4px;
   font-size:11px;font-weight:600;line-height:1;
   font-variant-numeric:tabular-nums;
   color:var(--muted-foreground,#71717A);
@@ -375,8 +394,11 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     pageHostEl.setAttribute('data-open', '1');
   }
 
-  async function toggleUsagePage(forceState?: boolean): Promise<void> {
-    const next = forceState !== undefined ? forceState : !state.pageOpen;
+  async function toggleUsagePage(
+    forceState?: boolean,
+    targetTab?: 'overview' | 'details' | 'settings',
+  ): Promise<void> {
+    const next = forceState !== undefined ? forceState : targetTab ? true : !state.pageOpen;
     state.pageOpen = next;
     renderSidebarNav();
     if (!next) {
@@ -391,9 +413,21 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     }
     if (disposed || !state.pageOpen) return;
     if (pageHostEl && state.webUiUrl) {
-      const existingFrame = pageHostEl.querySelector('iframe');
-      if (!existingFrame || existingFrame.getAttribute('src') !== state.webUiUrl) {
-        pageHostEl.innerHTML = `<iframe title="Usage Bar" src="${esc(state.webUiUrl)}"></iframe>`;
+      const existingFrame = pageHostEl.querySelector<HTMLIFrameElement>('iframe');
+      if (!existingFrame || existingFrame.getAttribute('data-ab-base-url') !== state.webUiUrl) {
+        let frameUrl = state.webUiUrl;
+        if (targetTab) {
+          try {
+            const u = new URL(frameUrl);
+            u.searchParams.set('tab', targetTab);
+            frameUrl = u.toString();
+          } catch {
+            // Keep base URL if URL parsing fails
+          }
+        }
+        pageHostEl.innerHTML = `<iframe title="Usage Bar" data-ab-base-url="${esc(state.webUiUrl)}" src="${esc(frameUrl)}"></iframe>`;
+      } else if (targetTab) {
+        existingFrame.contentWindow?.postMessage({ type: 'antibar:set-tab', tab: targetTab }, '*');
       }
     }
     layoutPageHost();
@@ -440,7 +474,10 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       btn.innerHTML = `
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" style="flex:none" aria-hidden="true"><path d="M170-170v-300h60v300h-60Zm280 0v-620h60v620h-60Zm280 0v-440h60v440h-60Z"/></svg>
         <span class="truncate">Usage Bar</span>
-        <span class="ab-side-quota" hidden></span>
+        <span class="ab-side-badges">
+          <span class="ab-side-update" hidden></span>
+          <span class="ab-side-quota" hidden></span>
+        </span>
       `;
       btn.addEventListener('click', (e) => {
         e.preventDefault();
@@ -468,15 +505,52 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         btn.classList.remove('bg-sidebar-muted');
         btn.style.background = 'transparent';
       }
-      let quotaSpan = btn.querySelector<HTMLElement>('.ab-side-quota');
+      let badgesWrap = btn.querySelector<HTMLElement>('.ab-side-badges');
+      if (!badgesWrap) {
+        badgesWrap = document.createElement('span');
+        badgesWrap.className = 'ab-side-badges';
+        const oldQuota = btn.querySelector<HTMLElement>('.ab-side-quota');
+        if (oldQuota) badgesWrap.append(oldQuota);
+        btn.append(badgesWrap);
+      }
+      let updateSpan = badgesWrap.querySelector<HTMLElement>('.ab-side-update');
+      if (!updateSpan) {
+        updateSpan = document.createElement('span');
+        updateSpan.className = 'ab-side-update';
+        updateSpan.hidden = true;
+        badgesWrap.prepend(updateSpan);
+      }
+      if (!updateSpan.dataset.abBound) {
+        updateSpan.dataset.abBound = '1';
+        updateSpan.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void toggleUsagePage(true, 'settings');
+        });
+      }
+      let quotaSpan = badgesWrap.querySelector<HTMLElement>('.ab-side-quota');
       if (!quotaSpan) {
         quotaSpan = document.createElement('span');
         quotaSpan.className = 'ab-side-quota';
         quotaSpan.hidden = true;
-        btn.append(quotaSpan);
+        badgesWrap.append(quotaSpan);
       }
       const ss = state.sidebarStatus;
       const l = loc();
+      const upd = ss?.update;
+      const hasUpdate = Boolean(upd?.hasUpdate && upd.latestVersion);
+      const updTitleLine =
+        hasUpdate && upd?.latestVersion
+          ? `${t(l, 'sideUpdateTipPrefix')} v${upd.latestVersion} (${t(l, 'sideUpdateTipAction')})`
+          : '';
+      if (hasUpdate && upd?.latestVersion) {
+        updateSpan.hidden = false;
+        updateSpan.title = updTitleLine;
+        updateSpan.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3"/><path d="M4 7l4-4 4 4"/></svg><span>${esc(t(l, 'sideUpdateBadge'))}</span>`;
+      } else {
+        updateSpan.hidden = true;
+        updateSpan.title = '';
+      }
       if (ss && ss.status === 'ok' && ss.minRemainingPercent !== null) {
         const minPct = Math.max(0, Math.min(100, Math.round(ss.minRemainingPercent)));
         const isCritical = ss.isLow && minPct <= Math.max(5, Math.floor(ss.lowQuotaThreshold / 2));
@@ -488,11 +562,11 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
           const eta = fmtEtaMinutes(g.etaMinutes, l);
           return eta ? `${g.label}: ${rem} (${t(l, 'etaPrefix')} ${eta} ${t(l, 'etaSuffix')})` : `${g.label}: ${rem}`;
         });
-        const alertNote = ss.isLow ? ` | ${t(l, 'lowQuotaAlert')}` : '';
-        btn.title = `Usage Bar${alertNote}\n${poolLines.join('\n')}`;
+        const headLine = [updTitleLine, ss.isLow ? t(l, 'lowQuotaAlert') : ''].filter(Boolean).join(' | ');
+        btn.title = headLine ? `Usage Bar | ${headLine}\n${poolLines.join('\n')}` : `Usage Bar\n${poolLines.join('\n')}`;
       } else {
         quotaSpan.hidden = true;
-        btn.title = 'Usage Bar';
+        btn.title = updTitleLine ? `Usage Bar | ${updTitleLine}` : 'Usage Bar';
       }
     }
   }
