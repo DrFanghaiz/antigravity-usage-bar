@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ import {
   normalizeVersion,
   parseChecksumText,
   parseGitHubReleasePayload,
+  resolveExtractedPluginRoot,
   UpdateManager,
   verifyBufferSha256,
 } from '../.test-dist/server/updater.js';
@@ -199,6 +201,118 @@ test('UsageCore.getSidebarStatus exposes cached update availability and clears w
     const coreUpToDate = new UsageCore(dataUpToDate, appDir);
     const s2 = await coreUpToDate.getSidebarStatus();
     assert.deepEqual(s2.update, { hasUpdate: false, latestVersion: PLUGIN_VERSION });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveExtractedPluginRoot handles flat, nested plugin dir, single wrapper dir, and missing manifest', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-extract-root-'));
+  try {
+    const flatDir = join(dir, 'flat');
+    mkdirSync(flatDir, { recursive: true });
+    writeFileSync(join(flatDir, 'plugin.json'), '{"name":"antigravity-usage-bar"}', 'utf8');
+    assert.equal(resolveExtractedPluginRoot(flatDir), flatDir);
+
+    const nestedDir = join(dir, 'nested');
+    const nestedInner = join(nestedDir, 'antigravity-usage-bar');
+    mkdirSync(nestedInner, { recursive: true });
+    writeFileSync(join(nestedInner, 'plugin.json'), '{"name":"antigravity-usage-bar"}', 'utf8');
+    assert.equal(resolveExtractedPluginRoot(nestedDir), nestedInner);
+
+    const wrappedDir = join(dir, 'wrapped');
+    const wrappedInner = join(wrappedDir, 'release-v2.2.2');
+    mkdirSync(wrappedInner, { recursive: true });
+    mkdirSync(join(wrappedDir, '__MACOSX'), { recursive: true });
+    writeFileSync(join(wrappedInner, 'plugin.json'), '{"name":"antigravity-usage-bar"}', 'utf8');
+    assert.equal(resolveExtractedPluginRoot(wrappedDir), wrappedInner);
+
+    const emptyDir = join(dir, 'empty');
+    mkdirSync(emptyDir, { recursive: true });
+    assert.equal(resolveExtractedPluginRoot(emptyDir), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UpdateManager.applyUpdate installs both flat and legacy nested release ZIPs cleanly', async (t) => {
+  if (process.platform !== 'win32') {
+    t.skip('Expand-Archive integration test requires Windows PowerShell');
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-apply-zip-'));
+  try {
+    const runCase = async (name, nested) => {
+      const caseDir = join(dir, name);
+      const srcRoot = join(caseDir, 'src');
+      const payloadDir = nested ? join(srcRoot, 'antigravity-usage-bar') : srcRoot;
+      const zipPath = join(caseDir, 'antigravity-usage-bar-v2.2.2.zip');
+      const dataDir = join(caseDir, 'data');
+      const installDir = join(caseDir, 'install');
+
+      mkdirSync(join(payloadDir, 'bin'), { recursive: true });
+      mkdirSync(installDir, { recursive: true });
+      writeFileSync(join(installDir, 'plugin.json'), JSON.stringify({ name: 'antigravity-usage-bar', version: '2.2.1' }), 'utf8');
+      writeFileSync(join(payloadDir, 'plugin.json'), JSON.stringify({ name: 'antigravity-usage-bar', version: '2.2.2' }), 'utf8');
+      writeFileSync(join(payloadDir, 'bin', 'server.mjs'), '// v2.2.2\n', 'utf8');
+
+      const zipRoot = nested ? srcRoot : payloadDir;
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('${zipRoot.replace(/'/g, "''")}', '${zipPath.replace(/'/g, "''")}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`,
+        ],
+        { stdio: 'ignore' },
+      );
+
+      const zipBuf = readFileSync(zipPath);
+      const digest = createHash('sha256').update(zipBuf).digest('hex');
+      const releaseJson = {
+        tag_name: 'v2.2.2',
+        html_url: 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases/tag/v2.2.2',
+        assets: [
+          {
+            name: 'antigravity-usage-bar-v2.2.2.zip',
+            browser_download_url: 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases/download/v2.2.2/antigravity-usage-bar-v2.2.2.zip',
+          },
+          {
+            name: 'checksums.txt',
+            browser_download_url: 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases/download/v2.2.2/checksums.txt',
+          },
+        ],
+      };
+
+      const mockFetch = async (url) => {
+        if (url.endsWith('/releases/latest')) {
+          return new Response(JSON.stringify(releaseJson), { status: 200 });
+        }
+        if (url.endsWith('.zip')) {
+          return new Response(zipBuf, { status: 200 });
+        }
+        if (url.endsWith('checksums.txt')) {
+          return new Response(`${digest}  antigravity-usage-bar-v2.2.2.zip\n`, { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      };
+
+      const mgr = new UpdateManager(dataDir, '2.2.1');
+      const res = await mgr.applyUpdate(installDir, mockFetch);
+      assert.equal(res.status, 'updated', `case=${name}, message=${res.message}`);
+      assert.equal(res.currentVersion, '2.2.2');
+      assert.equal(existsSync(join(installDir, 'plugin.json')), true);
+      assert.equal(existsSync(join(installDir, 'bin', 'server.mjs')), true);
+      assert.equal(existsSync(join(installDir, 'antigravity-usage-bar', 'plugin.json')), false);
+      const installedManifest = JSON.parse(readFileSync(join(installDir, 'plugin.json'), 'utf8'));
+      assert.equal(installedManifest.version, '2.2.2');
+    };
+
+    await runCase('flat', false);
+    await runCase('nested', true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

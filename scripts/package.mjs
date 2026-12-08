@@ -18,19 +18,46 @@ if (!existsSync(PLUGIN_DIR)) {
 
 rmSync(ZIP_PATH, { force: true });
 
+const psQuote = (p) => p.replace(/'/g, "''");
+
 if (process.platform === 'win32') {
   execFileSync(
-    'powershell',
+    'powershell.exe',
     [
       '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
       '-Command',
-      `$ProgressPreference = 'SilentlyContinue'; Compress-Archive -Path '${PLUGIN_DIR}' -DestinationPath '${ZIP_PATH}' -Force`,
+      [
+        "$ErrorActionPreference = 'Stop'",
+        'Add-Type -AssemblyName System.IO.Compression',
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+        `$src = (Resolve-Path -LiteralPath '${psQuote(PLUGIN_DIR)}').Path`,
+        `$dst = '${psQuote(ZIP_PATH)}'`,
+        '$zip = [System.IO.Compression.ZipFile]::Open($dst, [System.IO.Compression.ZipArchiveMode]::Create)',
+        'try {',
+        '  Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {',
+        '    $rel = $_.FullName.Substring($src.Length).TrimStart("\\", "/").Replace("\\", "/")',
+        '    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null',
+        '  }',
+        '} finally {',
+        '  $zip.Dispose()',
+        '}',
+        '$verify = [System.IO.Compression.ZipFile]::OpenRead($dst)',
+        'try {',
+        "  $names = @($verify.Entries | ForEach-Object { $_.FullName })",
+        "  if ($names -notcontains 'plugin.json') { throw 'Packaged ZIP is missing root plugin.json' }",
+        "  if ($names -notcontains 'sidecars/usage-bar/sidecar.json') { throw 'Packaged ZIP is missing sidecars/usage-bar/sidecar.json' }",
+        '} finally {',
+        '  $verify.Dispose()',
+        '}',
+      ].join('; '),
     ],
     { stdio: 'inherit' },
   );
 } else {
-  execFileSync('zip', ['-r', ZIP_PATH, 'antigravity-usage-bar'], {
-    cwd: join(ROOT, 'dist'),
+  execFileSync('zip', ['-r', ZIP_PATH, '.'], {
+    cwd: PLUGIN_DIR,
     stdio: 'inherit',
   });
 }

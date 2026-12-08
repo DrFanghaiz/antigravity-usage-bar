@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { UpdateStateSnapshot } from '../shared/types.js';
@@ -123,6 +123,33 @@ export function parseGitHubReleasePayload(raw: unknown, currentVersion: string):
 
 export function defaultPluginInstallDir(): string {
   return join(homedir(), '.gemini', 'config', 'plugins', 'antigravity-usage-bar');
+}
+
+export function resolveExtractedPluginRoot(extractDir: string): string | null {
+  if (existsSync(join(extractDir, 'plugin.json'))) {
+    return extractDir;
+  }
+
+  const namedDir = join(extractDir, 'antigravity-usage-bar');
+  if (existsSync(join(namedDir, 'plugin.json'))) {
+    return namedDir;
+  }
+
+  try {
+    const entries = readdirSync(extractDir, { withFileTypes: true }).filter(
+      (entry) => entry.isDirectory() && entry.name !== '__MACOSX',
+    );
+    if (entries.length === 1) {
+      const candidate = join(extractDir, entries[0].name);
+      if (existsSync(join(candidate, 'plugin.json'))) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Ignore read errors
+  }
+
+  return null;
 }
 
 export class UpdateManager {
@@ -382,15 +409,16 @@ export class UpdateManager {
           '-ExecutionPolicy',
           'Bypass',
           '-Command',
-          `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+          `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${zipPath.replace(/'/g, "''")}', '${extractDir.replace(/'/g, "''")}')`,
         ],
         { stdio: 'ignore', timeout: 20_000 },
       );
 
-      const manifestPath = join(extractDir, 'plugin.json');
-      if (!existsSync(manifestPath)) {
+      const payloadDir = resolveExtractedPluginRoot(extractDir);
+      if (!payloadDir) {
         throw new Error('解压包缺少 plugin.json');
       }
+      const manifestPath = join(payloadDir, 'plugin.json');
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { name?: string; version?: string };
       if (manifest.name !== 'antigravity-usage-bar') {
         throw new Error('插件包标识不匹配');
@@ -401,7 +429,7 @@ export class UpdateManager {
       }
       touchedInstallDir = true;
       mkdirSync(installDir, { recursive: true });
-      cpSync(extractDir, installDir, { recursive: true, force: true });
+      cpSync(payloadDir, installDir, { recursive: true, force: true });
 
       const nextVer = normalizeVersion(manifest.version || latest.latestVersion || this.currentVersion);
       this.state = {
