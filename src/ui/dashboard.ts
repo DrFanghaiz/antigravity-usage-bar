@@ -73,7 +73,8 @@ function esc(value: unknown): string {
 function toDatetimeLocalValue(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const millis = d.getMilliseconds();
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${millis ? `.${String(millis).padStart(3, '0')}` : ''}`;
 }
 
 function fmtClock(ms: number | null | undefined): string {
@@ -98,45 +99,49 @@ function fmtIsoLocal(iso: string | null | undefined): string {
   return Number.isFinite(ms) ? fmtShortDateTime(ms) : '—';
 }
 
-function fmtCountdown(resetTimeMs: number | null, nowMs: number): string {
-  if (!resetTimeMs || !Number.isFinite(resetTimeMs)) return '重置时间未知';
+function fmtCountdown(resetTimeMs: number | null, nowMs: number, loc: ResolvedLocale): string {
+  if (!resetTimeMs || !Number.isFinite(resetTimeMs)) return t(loc, 'resetUnknown');
   const diff = resetTimeMs - nowMs;
-  const clock = new Date(resetTimeMs).toLocaleTimeString('zh-CN', {
+  const clock = new Date(resetTimeMs).toLocaleTimeString(loc === 'zh' ? 'zh-CN' : 'en-US', {
     hour: '2-digit',
     minute: '2-digit',
-    hour12: false,
+    hourCycle: 'h23',
   });
-  if (diff <= 0) return `已到重置窗口 ${clock}`;
+  if (diff <= 0) return t(loc, 'resetReached', { clock });
   const mins = Math.floor(diff / 60_000);
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
-  if (hours >= 24) {
-    const days = Math.floor(hours / 24);
-    const remHours = hours % 24;
-    return `${days}d ${remHours}h 后重置 (${clock})`;
-  }
-  if (hours > 0) return `${hours}h ${String(remMins).padStart(2, '0')}m 后重置 (${clock})`;
-  return `${Math.max(1, remMins)}m 后重置 (${clock})`;
+  const duration = hours >= 24
+    ? `${Math.floor(hours / 24)}d ${hours % 24}h`
+    : hours > 0
+      ? `${hours}h ${String(remMins).padStart(2, '0')}m`
+      : `${Math.max(1, remMins)}m`;
+  return t(loc, 'resetIn', { duration, clock });
 }
 
-function fmtTokens(n: number): string {
-  if (!Number.isFinite(n)) return '不可用';
-  if (n === 0) return '0';
-  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
-  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
+function fmtTokens(n: number, loc: ResolvedLocale): string {
+  if (!Number.isFinite(n)) return t(loc, 'unavailable');
+  if (loc === 'en') {
+    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}${t(loc, 'tokenLarge')}`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}${t(loc, 'tokenMedium')}`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}${t(loc, 'tokenSmall')}`;
+  } else {
+    if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}${t(loc, 'tokenLarge')}`;
+    if (n >= 10_000) return `${(n / 10_000).toFixed(1)}${t(loc, 'tokenMedium')}`;
+  }
   return n.toLocaleString('en-US');
 }
 
-function fmtUsd(usd: number | null, status: string): string {
+function fmtUsd(usd: number | null, status: string, loc: ResolvedLocale): string {
   if (status === 'zero') return '$0.00';
-  if (usd === null || status === 'unavailable') return '不可用';
+  if (usd === null || status === 'unavailable') return t(loc, 'unavailable');
   const formatted = usd < 0.01 && usd > 0 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
-  return status === 'partial' ? `≈ ${formatted} (部分)` : `≈ ${formatted}`;
+  return status === 'partial' ? `≈ ${formatted} (${t(loc, 'partialTag')})` : `≈ ${formatted}`;
 }
 
-function fmtEstimatePct(est: QuotaEstimateResult | null | undefined): string {
+function fmtEstimatePct(est: QuotaEstimateResult | null | undefined, loc: ResolvedLocale): string {
   if (!est || est.status === 'unavailable' || est.minPercent === null || est.maxPercent === null) {
-    return '不可用';
+    return t(loc, 'unavailable');
   }
   if (est.status === 'zero') return '0%';
   const fmt = (v: number) => (v < 0.01 && v > 0 ? '<0.01' : v.toFixed(2));
@@ -213,8 +218,8 @@ function buildExportData(payload: UsageDashboardPayload, fmt: 'md' | 'csv' | 'js
           '',
           c.totalTokens,
           c.apiEquivalentUsd ?? '',
-          fmtEstimatePct(c.estimate5h),
-          fmtEstimatePct(c.estimateWeekly),
+          fmtEstimatePct(c.estimate5h, 'en'),
+          fmtEstimatePct(c.estimateWeekly, 'en'),
           new Date(c.lastActivityMs).toISOString(),
         ]
           .map(csvCell)
@@ -235,8 +240,8 @@ function buildExportData(payload: UsageDashboardPayload, fmt: 'md' | 'csv' | 'js
     `- Account: ${acct}`,
     `- Window: ${fmtShortDateTime(payload.range.startMs)} -> ${fmtShortDateTime(payload.range.endMs)}`,
     `- Total Tokens: ${payload.localUsage.totalTokens.toLocaleString('en-US')} (Requests: ${payload.localUsage.totalRequests})`,
-    `- API Equivalent: ${fmtUsd(payload.localUsage.apiEquivalentUsd, payload.localUsage.apiEquivalentStatus)}`,
-    `- 5h Est: ${fmtEstimatePct(payload.localUsage.estimate5h)} / Weekly Est: ${fmtEstimatePct(payload.localUsage.estimateWeekly)}`,
+    `- API Equivalent: ${fmtUsd(payload.localUsage.apiEquivalentUsd, payload.localUsage.apiEquivalentStatus, 'en')}`,
+    `- 5h Est: ${fmtEstimatePct(payload.localUsage.estimate5h, 'en')} / Weekly Est: ${fmtEstimatePct(payload.localUsage.estimateWeekly, 'en')}`,
     '',
     '## Models',
     '',
@@ -253,7 +258,7 @@ function buildExportData(payload: UsageDashboardPayload, fmt: 'md' | 'csv' | 'js
     '| :--- | :--- | ---: | ---: | ---: | ---: | ---: |',
     ...(payload.localUsage.topConversations ?? []).map(
       (c) =>
-        `| ${(c.title || c.conversationId.slice(0, 10)).replace(/\|/g, '/')} | ${fmtShortDateTime(c.lastActivityMs)} | ${c.requestCount} | ${c.totalTokens} | ${fmtEstimatePct(c.estimate5h)} | ${fmtEstimatePct(c.estimateWeekly)} | ${fmtUsd(c.apiEquivalentUsd, c.apiEquivalentStatus)} |`,
+        `| ${(c.title || c.conversationId.slice(0, 10)).replace(/\|/g, '/')} | ${fmtShortDateTime(c.lastActivityMs)} | ${c.requestCount} | ${c.totalTokens} | ${fmtEstimatePct(c.estimate5h, 'en')} | ${fmtEstimatePct(c.estimateWeekly, 'en')} | ${fmtUsd(c.apiEquivalentUsd, c.apiEquivalentStatus, 'en')} |`,
     ),
   ];
   return {
@@ -404,7 +409,7 @@ export function createDashboardController(transport: DashboardTransport) {
         applyPayload(payload);
       } else {
         state.loading = false;
-        state.localError = '未返回有效额度数据';
+        state.localError = t(resolveLocale(state.payload?.preferences.locale), 'invalidQuotaPayload');
         render();
       }
     } catch (err) {
@@ -452,20 +457,19 @@ export function createDashboardController(transport: DashboardTransport) {
     const startMs = Date.parse(state.customStartInput);
     const endMs = Date.parse(state.customEndInput);
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs) {
-      state.localError = '自选区间无效：开始时间必须早于结束时间';
+      state.localError = t(resolveLocale(state.payload?.preferences.locale), 'invalidCustomRange');
       render();
       return;
     }
+    await queryCustomRange(startMs, endMs);
+  }
+
+  async function queryCustomRange(startMs: number, endMs: number): Promise<void> {
+    state.preset = 'custom';
     state.customAppliedStartMs = startMs;
     state.customAppliedEndMs = endMs;
     state.selectedDayKey = null;
-    await runRequest(() =>
-      transport.queryRange({
-        preset: 'custom',
-        startMs,
-        endMs,
-      }),
-    );
+    await runRequest(() => transport.queryRange({ preset: 'custom', startMs, endMs }));
   }
 
   function renderQuotaCard(group: QuotaGroup, nowMs: number, loc: ResolvedLocale, burn?: QuotaBurnEstimate): string {
@@ -475,14 +479,14 @@ export function createDashboardController(transport: DashboardTransport) {
     const fillWidth = pct !== null ? Math.max(0, Math.min(100, pct)) : 0;
     const circumference = 113.097;
     const dashOffset = circumference * (1 - fillWidth / 100);
-    const resetText = fmtCountdown(group.resetTimeMs, nowMs);
+    const resetText = fmtCountdown(group.resetTimeMs, nowMs, loc);
     const isWeeklyCapped =
       group.resetTimeMs !== null &&
       group.resetTimeMs - nowMs > 6 * 3_600_000 &&
       pct !== null &&
       pct < 100;
     const weeklyBadge = isWeeklyCapped
-      ? `<span class="badge-soft badge-warn" title="${loc === 'en' ? 'Remaining capped by weekly quota window' : '当前剩余百分比受周额度上限约束（非 5h 窗口）'}">${esc(t(loc, 'weeklyCapped'))}</span>`
+      ? `<span class="badge-soft badge-warn" title="${t(loc, 'weeklyCapHint')}">${esc(t(loc, 'weeklyCapped'))}</span>`
       : '';
     const etaBadge =
       burn?.etaMinutes !== null && burn?.etaMinutes !== undefined
@@ -586,7 +590,7 @@ export function createDashboardController(transport: DashboardTransport) {
       .join('');
 
     return `
-      <div class="timeline-box" aria-label="${loc === 'en' ? 'Quota History Timeline' : '剩余额度走势'}">
+      <div class="timeline-box" aria-label="${t(loc, 'quotaHistoryLabel')}">
         <svg class="timeline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
           <line x1="${padL}" y1="${yOf(100).toFixed(1)}" x2="${W - padR}" y2="${yOf(100).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3"/>
           <line x1="${padL}" y1="${yOf(50).toFixed(1)}" x2="${W - padR}" y2="${yOf(50).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3"/>
@@ -605,35 +609,30 @@ export function createDashboardController(transport: DashboardTransport) {
     `;
   }
 
-  function renderDeltaRow(delta: GroupRangeDelta): string {
+  function renderDeltaRow(delta: GroupRangeDelta, loc: ResolvedLocale): string {
     const isExpanded = state.expandedSegments.has(delta.groupKey);
-    const deltaText =
-      delta.deltaPp === null
-        ? '不可用'
-        : delta.deltaPp > 0
-          ? `−${delta.deltaPp.toFixed(1)} 百分点`
-          : delta.deltaPp === 0
-            ? '0.0 百分点'
-            : `+${Math.abs(delta.deltaPp).toFixed(1)} 百分点`;
+    const deltaText = delta.deltaPp === null
+      ? t(loc, 'unavailable')
+      : `${delta.deltaPp > 0 ? '−' : delta.deltaPp < 0 ? '+' : ''}${Math.abs(delta.deltaPp).toFixed(1)} ${t(loc, 'percentagePoints')}`;
 
-    const partialBadge = delta.isPartial ? `<span class="badge-soft badge-warn">部分</span>` : '';
+    const partialBadge = delta.isPartial ? `<span class="badge-soft badge-warn">${t(loc, 'partialTag')}</span>` : '';
     const segBtn =
       delta.segments.length > 0
-        ? `<button type="button" class="btn btn-ghost" data-action="toggle-segments" data-group="${esc(delta.groupKey)}" aria-expanded="${isExpanded}">采样 ${delta.segments.length} 段 ${isExpanded ? '▴' : '▾'}</button>`
+        ? `<button type="button" class="btn btn-ghost" data-action="toggle-segments" data-group="${esc(delta.groupKey)}" aria-expanded="${isExpanded}">${t(loc, 'sampledSegments', { count: delta.segments.length })} ${isExpanded ? '▴' : '▾'}</button>`
         : '';
 
     const segList =
       isExpanded && delta.segments.length > 0
         ? `<div class="segments-list">
-            ${delta.partialReasons.length ? `<div>提示：${esc(delta.partialReasons.join('；'))}</div>` : ''}
+            ${delta.partialReasons.length ? `<div>${esc(t(loc, 'segmentHint', { reason: delta.partialReasons.join(loc === 'zh' ? '；' : '; ') }))}</div>` : ''}
             ${delta.segments
               .map(
                 (seg) => {
                   const winTag =
                     seg.resetTimeMs !== null && seg.resetTimeMs - seg.endMs > 6 * 3_600_000
-                      ? ' [周]'
+                      ? ` ${t(loc, 'weeklySegmentTag')}`
                       : '';
-                  return `<div class="segment-item"><span>第 ${seg.index} 段${winTag} / ${fmtShortDateTime(seg.startMs)} → ${fmtShortDateTime(seg.endMs)} (${seg.sampleCount}点)</span><span>${seg.startPercent}% → ${seg.endPercent}% (${seg.deltaPp >= 0 ? `−${seg.deltaPp}` : `+${Math.abs(seg.deltaPp)}`} pp)</span></div>`;
+                  return `<div class="segment-item"><span>${t(loc, 'segmentNumber', { index: seg.index })}${winTag} / ${fmtShortDateTime(seg.startMs)} → ${fmtShortDateTime(seg.endMs)} (${t(loc, 'samplePoints', { count: seg.sampleCount })})</span><span>${seg.startPercent}% → ${seg.endPercent}% (${seg.deltaPp >= 0 ? `−${seg.deltaPp}` : `+${Math.abs(seg.deltaPp)}`} ${t(loc, 'percentagePoints')})</span></div>`;
                 },
               )
               .join('')}
@@ -653,14 +652,14 @@ export function createDashboardController(transport: DashboardTransport) {
     `;
   }
 
-  function renderDailyChart(buckets: DailyUsageBucket[]): string {
+  function renderDailyChart(buckets: DailyUsageBucket[], loc: ResolvedLocale): string {
     if (buckets.length <= 1) return '';
     const maxTokens = Math.max(1, ...buckets.map((b) => b.totalTokens));
     const isCompact = buckets.length > 10;
     const step = isCompact ? Math.ceil(buckets.length / 6) : 1;
     const minTailGap = Math.ceil(step / 2);
     return `
-      <div class="daily-chart${isCompact ? ' compact' : ''}" role="group" aria-label="每日用量柱状图">
+      <div class="daily-chart${isCompact ? ' compact' : ''}" role="group" aria-label="${t(loc, 'dailyChartLabel')}">
         ${buckets
           .map((b, idx) => {
             const totalH = b.totalTokens > 0 ? Math.max(3, Math.round((b.totalTokens / maxTokens) * 42)) : 0;
@@ -675,7 +674,7 @@ export function createDashboardController(transport: DashboardTransport) {
               idx === buckets.length - 1 ||
               (idx % step === 0 && buckets.length - 1 - idx >= minTailGap);
             return `
-              <button type="button" class="day-col" data-action="select-day" data-day="${esc(b.dateKey)}" aria-pressed="${pressed}" title="${esc(b.dateKey)} / ${fmtTokens(b.totalTokens)} tokens">
+              <button type="button" class="day-col" data-action="select-day" data-day="${esc(b.dateKey)}" aria-pressed="${pressed}" title="${esc(b.dateKey)} / ${fmtTokens(b.totalTokens, loc)} ${t(loc, 'metricTokens')}">
                 <div class="day-bar-wrap">
                   <div class="day-bar-stack" style="height: ${totalH}px">
                     <div class="comp-seg-cache" style="height: ${cacheH}px"></div>
@@ -717,28 +716,35 @@ export function createDashboardController(transport: DashboardTransport) {
       return 1;
     };
 
+    const dateLocale = loc === 'zh' ? 'zh-CN' : 'en-US';
+    const weekday = new Intl.DateTimeFormat(dateLocale, { weekday: loc === 'zh' ? 'narrow' : 'short' });
+    const month = new Intl.DateTimeFormat(dateLocale, { month: 'short' });
+    const weekdayLabels = [0, 2, 4].map((i) => {
+      const day = new Date(`${buckets[0].dateKey}T00:00:00`);
+      day.setDate(day.getDate() + i);
+      return `<span class="heatmap-weekday" style="grid-row:${i + 2}">${esc(weekday.format(day))}</span>`;
+    });
+
+    const monthTicks = buckets.flatMap((b, i) => b.dateKey.endsWith('-01') ? [i] : []);
+    if (monthTicks[0] !== 0 && (monthTicks[0] ?? buckets.length) >= 21) monthTicks.unshift(0);
     const totalCols = Math.ceil(buckets.length / 7);
-    const paddedCells = totalCols * 7;
-    const cellsHtml: string[] = [];
-    for (let i = 0; i < paddedCells; i++) {
-      if (i >= buckets.length) {
-        cellsHtml.push('<span class="heat-cell heat-empty-pad" aria-hidden="true"></span>');
-        continue;
-      }
-      const b = buckets[i];
-      const v = metricVal(b);
-      const lvl = levelFor(v);
-      const isSelected = state.selectedDayKey === b.dateKey ? '1' : '0';
-      const clickable = inRangeKeys.has(b.dateKey);
-      const tip = `${b.dateKey} | Token: ${fmtTokens(b.totalTokens)} | ${t(loc, 'colReq')}: ${b.requestCount} | API: ${b.apiEquivalentUsd > 0 ? `$${b.apiEquivalentUsd.toFixed(2)}` : '$0.00'}`;
-      cellsHtml.push(
-        `<button type="button" class="heat-cell" data-level="${lvl}" data-selected="${isSelected}" ${clickable ? `data-action="select-day" data-day="${esc(b.dateKey)}"` : 'disabled'} title="${esc(tip)}" aria-label="${esc(tip)}"></button>`,
-      );
-    }
+    const monthLabels = monthTicks.map((i) => {
+      const col = Math.floor(i / 7);
+      const end = totalCols - col < 3 ? ' heatmap-month-end' : '';
+      return `<span class="heatmap-month${end}" style="grid-column:${col + 2}">${esc(month.format(new Date(`${buckets[i].dateKey}T00:00:00`)))}</span>`;
+    });
+
+    const cellsHtml = buckets.map((b, i) => {
+      const level = levelFor(metricVal(b));
+      const inRange = inRangeKeys.has(b.dateKey);
+      const selected = state.selectedDayKey === b.dateKey;
+      const action = inRange ? 'select-day' : 'drilldown-day';
+      const enabled = inRange || b.requestCount > 0;
+      const tip = `${b.dateKey} | Token: ${fmtTokens(b.totalTokens, loc)} | ${t(loc, 'colReq')}: ${b.requestCount} | API: $${b.apiEquivalentUsd.toFixed(2)}`;
+      return `<button type="button" class="heat-cell" style="grid-area:${i % 7 + 2}/${Math.floor(i / 7) + 2}" data-level="${level}" data-selected="${selected ? '1' : '0'}" ${enabled ? `data-action="${action}" data-day="${esc(b.dateKey)}"` : 'disabled'} ${inRange ? `aria-pressed="${selected}"` : ''} title="${esc(tip)}" aria-label="${esc(tip)}"></button>`;
+    });
 
     const activeDays = buckets.filter((b) => b.requestCount > 0).length;
-    const axisIndices = [0, Math.floor(buckets.length * 0.33), Math.floor(buckets.length * 0.66), buckets.length - 1];
-    const axisLabels = Array.from(new Set(axisIndices.map((idx) => buckets[idx]?.dateKey.slice(5).replace('-', '/') ?? ''))).filter(Boolean);
 
     return `
       <section class="section-card" aria-label="${esc(t(loc, 'heatmapTitle'))}">
@@ -753,9 +759,12 @@ export function createDashboardController(transport: DashboardTransport) {
             <button type="button" class="pill-btn" role="tab" data-action="heat-metric" data-metric="usd" aria-selected="${state.heatmapMetric === 'usd'}">${esc(t(loc, 'metricUsd'))}</button>
           </div>
         </div>
-        <div class="heatmap-grid">${cellsHtml.join('')}</div>
+        <div class="heatmap-scroll">
+          <div class="heatmap-grid" style="--heatmap-weeks:${totalCols}">
+            ${monthLabels.join('')}${weekdayLabels.join('')}${cellsHtml.join('')}
+          </div>
+        </div>
         <div class="heatmap-axis">
-          <div class="heatmap-ticks">${axisLabels.map((lbl) => `<span>${esc(lbl)}</span>`).join('')}</div>
           <div class="heatmap-legend">
             <span>${esc(t(loc, 'less'))}</span>
             <i class="legend-sq" style="background:var(--heat-0)"></i>
@@ -843,21 +852,21 @@ export function createDashboardController(transport: DashboardTransport) {
       state.preset === 'custom'
         ? `<div class="custom-range-box">
             <div class="custom-inputs">
-              <label class="field-label">开始时间
-                <input id="custom-start" class="field-input" type="datetime-local" step="1" value="${esc(state.customStartInput)}" />
+              <label class="field-label">${t(loc, 'rangeStart')}
+                <input id="custom-start" class="field-input" type="datetime-local" step="0.001" value="${esc(state.customStartInput)}" />
               </label>
-              <label class="field-label">结束时间
-                <input id="custom-end" class="field-input" type="datetime-local" step="1" value="${esc(state.customEndInput)}" />
+              <label class="field-label">${t(loc, 'rangeEnd')}
+                <input id="custom-end" class="field-input" type="datetime-local" step="0.001" value="${esc(state.customEndInput)}" />
               </label>
             </div>
             <div class="custom-actions">
-              <div class="quick-chips" role="group" aria-label="快捷时长">
+              <div class="quick-chips" role="group" aria-label="${t(loc, 'quickDuration')}">
                 <button type="button" class="btn" data-action="quick-mins" data-mins="30">30m</button>
                 <button type="button" class="btn" data-action="quick-mins" data-mins="60">1h</button>
                 <button type="button" class="btn" data-action="quick-mins" data-mins="180">3h</button>
                 <button type="button" class="btn" data-action="quick-mins" data-mins="300">5h</button>
               </div>
-              <button type="button" class="btn btn-primary" data-action="apply-custom">应用</button>
+              <button type="button" class="btn btn-primary" data-action="apply-custom">${t(loc, 'rangeApply')}</button>
             </div>
           </div>`
         : '';
@@ -882,7 +891,7 @@ export function createDashboardController(transport: DashboardTransport) {
           : 'ok'
       : localUsage.apiEquivalentStatus;
 
-    const totalTokensLabel = localUsage.status === 'unavailable' ? '不可用' : fmtTokens(activeTotal);
+    const totalTokensLabel = localUsage.status === 'unavailable' ? t(loc, 'unavailable') : fmtTokens(activeTotal, loc);
     const totalInSum = activeInput + activeCache;
     const cacheRate = totalInSum > 0 ? ((activeCache / totalInSum) * 100).toFixed(1) : null;
 
@@ -891,9 +900,8 @@ export function createDashboardController(transport: DashboardTransport) {
     const estWeekly = selectedDay?.estimateWeekly ?? localUsage.estimateWeekly ?? localUsage.estimate;
     const est = primaryWin === 'weekly' ? estWeekly : est5h;
     const secondaryEst = primaryWin === 'weekly' ? est5h : estWeekly;
-    const secondaryLabel = primaryWin === 'weekly' ? '5h' : '周';
 
-    const estValueLabel = fmtEstimatePct(est);
+    const estValueLabel = fmtEstimatePct(est, loc);
     const estTag = est.isIncomplete
       ? `<span class="badge-soft badge-warn" title="${esc(est.unbenchmarkedModels.join(', '))}">${esc(t(loc, 'partialTag'))}</span>`
       : est.isIndirect
@@ -901,16 +909,16 @@ export function createDashboardController(transport: DashboardTransport) {
         : '';
     const winTag = selectedDay ? `${windowShortName(est.windowKind, loc)} / ${selectedDay.dateKey.slice(5)}` : windowShortName(est.windowKind, loc);
     const unbenchTip = est.unbenchmarkedModels.length > 0 ? ` / ${est.unbenchmarkedModels.join(', ')}` : '';
-    const estSub1 = `${secondaryLabel === '5h' ? '5h' : t(loc, 'winWeekly')} ${fmtEstimatePct(secondaryEst)} / ${planDisplayName(est.planKey)}`;
+    const estSub1 = `${primaryWin === 'weekly' ? '5h' : t(loc, 'winWeekly')} ${fmtEstimatePct(secondaryEst, loc)} / ${planDisplayName(est.planKey)}`;
     const activeCalFactor = est.windowKind === 'weekly' ? (payload.calibration?.factorWeekly ?? 1) : (payload.calibration?.factor5h ?? 1);
     const calSuffix =
       payload.calibration && Math.abs(activeCalFactor - 1) >= 0.02
-        ? ` / ${loc === 'en' ? 'Cal' : '校准'} ×${activeCalFactor.toFixed(2)}`
+        ? ` / ${t(loc, 'calibrationShort')} ×${activeCalFactor.toFixed(2)}`
         : '';
     const estSub2 =
       est.unbenchmarkedModels.length > 0
-        ? `${loc === 'en' ? 'Unbenchmarked' : '未计入'}: ${est.unbenchmarkedModels.join(', ')}`
-        : `${est.isIndirect ? (loc === 'en' ? 'Indirect API pool est.' : '基于 API 等值推算') : (loc === 'en' ? 'ModelDial API benchmark' : 'ModelDial API 等值基准')}${calSuffix}`;
+        ? `${t(loc, 'unbenchmarked')}: ${est.unbenchmarkedModels.join(', ')}`
+        : `${est.isIndirect ? (t(loc, 'indirectApiEstimate')) : (t(loc, 'apiBenchmark'))}${calSuffix}`;
 
     const avgUsdPerReq =
       activeUsd !== null && activeRequests > 0
@@ -947,8 +955,8 @@ export function createDashboardController(transport: DashboardTransport) {
           </div>
           <div class="kpi-hero">${esc(totalTokensLabel)}</div>
           <div class="kpi-sub-stack">
-            <span class="kpi-sub-line">${fmtTokens(activeInput)} ${loc === 'en' ? 'in' : '非缓存输入'} / ${fmtTokens(activeOutput)} ${loc === 'en' ? 'out' : '输出'}</span>
-            <span class="kpi-sub-line">${cacheRate ? `${t(loc, 'cacheHit')} <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache)})` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
+            <span class="kpi-sub-line">${fmtTokens(activeInput, loc)} ${t(loc, 'nonCachedInput')} / ${fmtTokens(activeOutput, loc)} ${t(loc, 'outputShort')}</span>
+            <span class="kpi-sub-line">${cacheRate ? `${t(loc, 'cacheHit')} <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache, loc)})` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
           </div>
           ${renderSparkline(spark, (p) => p.totalTokens, 'tok')}
         </article>
@@ -960,10 +968,10 @@ export function createDashboardController(transport: DashboardTransport) {
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="11" height="9" rx="1.8"/><path d="M5.5 7h5M5.5 9.5h3"/></svg>
             </span>
           </div>
-          <div class="kpi-hero">${esc(fmtUsd(activeUsd, activeUsdStatus))}</div>
+          <div class="kpi-hero">${esc(fmtUsd(activeUsd, activeUsdStatus, loc))}</div>
           <div class="kpi-sub-stack">
             <span class="kpi-sub-line">${avgUsdPerReq !== null ? `${t(loc, 'avgPerReq')} $${avgUsdPerReq.toFixed(3)}` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
-            <span class="kpi-sub-line">${t(loc, 'pricedPrefix')} ${pricedReqCount} / ${activeRequests} ${loc === 'en' ? 'reqs' : '次请求'}</span>
+            <span class="kpi-sub-line">${t(loc, 'pricedPrefix')} ${pricedReqCount} / ${activeRequests} ${t(loc, 'requestsUnit')}</span>
           </div>
           ${renderSparkline(spark, (p) => p.apiEquivalentUsd, 'usd')}
         </article>
@@ -978,17 +986,17 @@ export function createDashboardController(transport: DashboardTransport) {
     const outPct = activeTotal > 0 ? Math.max(0, 100 - inPct - cachePct) : 0;
     const compBarHtml =
       localUsage.status === 'ok' && activeTotal > 0
-        ? `<div class="comp-bar" aria-label="Token 构成">
+        ? `<div class="comp-bar" aria-label="${t(loc, 'tokenComposition')}">
             <div class="comp-seg-input" style="width:${((activeInput / activeTotal) * 100).toFixed(1)}%"></div>
             <div class="comp-seg-cache" style="width:${((activeCache / activeTotal) * 100).toFixed(1)}%"></div>
             <div class="comp-seg-output" style="width:${((activeOutput / activeTotal) * 100).toFixed(1)}%"></div>
           </div>
           <div class="legend-row">
-            <span class="legend-item"><i class="dot" style="background:var(--bar-input)"></i>输入 ${fmtTokens(activeInput)} (${inPct}%)</span>
-            <span class="legend-item"><i class="dot" style="background:var(--bar-cache)"></i>缓存 ${fmtTokens(activeCache)} (${cachePct}%)</span>
-            <span class="legend-item"><i class="dot" style="background:var(--bar-output)"></i>输出 ${fmtTokens(activeOutput)} (${outPct}%)</span>
+            <span class="legend-item"><i class="dot" style="background:var(--bar-input)"></i>${t(loc, 'tokenInput')} ${fmtTokens(activeInput, loc)} (${inPct}%)</span>
+            <span class="legend-item"><i class="dot" style="background:var(--bar-cache)"></i>${t(loc, 'tokenCache')} ${fmtTokens(activeCache, loc)} (${cachePct}%)</span>
+            <span class="legend-item"><i class="dot" style="background:var(--bar-output)"></i>${t(loc, 'tokenOutput')} ${fmtTokens(activeOutput, loc)} (${outPct}%)</span>
           </div>`
-        : '<div class="empty-note">当前时间段暂无本地 Token 记录</div>';
+        : `<div class="empty-note">${t(loc, 'noLocalTokens')}</div>`;
 
     const totalRangeTok = Math.max(1, localUsage.totalTokens);
     const fmtSharePct = (tok: number): string => {
@@ -1007,13 +1015,13 @@ export function createDashboardController(transport: DashboardTransport) {
                 const pctW = Math.max(3, Math.round((m.totalTokens / maxTok) * 100));
                 const usdPart =
                   m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null
-                    ? ` / ${fmtUsd(m.apiEquivalentUsd, 'ok').replace(/^≈\s*/, '')}`
-                    : ' / 未计价';
+                    ? ` / ${fmtUsd(m.apiEquivalentUsd, 'ok', loc).replace(/^≈\s*/, '')}`
+                    : ` / ${t(loc, 'unpriced')}`;
                 return `
                   <div class="model-bar-item">
                     <div class="model-bar-top">
                       <span class="model-bar-name" title="${esc(m.model)}">${esc(m.model)}</span>
-                      <span class="model-bar-meta">${fmtTokens(m.totalTokens)} (${fmtSharePct(m.totalTokens)} / ${m.requestCount}次)${esc(usdPart)}</span>
+                      <span class="model-bar-meta">${fmtTokens(m.totalTokens, loc)} (${fmtSharePct(m.totalTokens)} / ${t(loc, 'requestCount', { count: m.requestCount })})${esc(usdPart)}</span>
                     </div>
                     <div class="model-bar-track"><div class="model-bar-fill" style="width:${pctW}%"></div></div>
                   </div>
@@ -1043,16 +1051,16 @@ export function createDashboardController(transport: DashboardTransport) {
                   return `<tr>
                     <td>${esc(m.model)}</td>
                     <td>${m.requestCount}</td>
-                    <td>${fmtTokens(m.inputTokens)} / ${fmtTokens(m.cacheReadTokens)}${m.cacheHitPercent !== null ? ` (${m.cacheHitPercent}%)` : ''}</td>
-                    <td>${fmtTokens(m.outputTokens)}</td>
-                    <td><div class="tbl-share-cell"><span>${fmtTokens(m.totalTokens)}</span><span class="tbl-mini-bar" aria-hidden="true"><span class="tbl-mini-fill" style="width:${shareW}%"></span></span></div></td>
-                    <td>${m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null ? fmtUsd(m.apiEquivalentUsd, 'ok') : (loc === 'en' ? 'Unpriced' : '未计价')}</td>
+                    <td>${fmtTokens(m.inputTokens, loc)} / ${fmtTokens(m.cacheReadTokens, loc)}${m.cacheHitPercent !== null ? ` (${m.cacheHitPercent}%)` : ''}</td>
+                    <td>${fmtTokens(m.outputTokens, loc)}</td>
+                    <td><div class="tbl-share-cell"><span>${fmtTokens(m.totalTokens, loc)}</span><span class="tbl-mini-bar" aria-hidden="true"><span class="tbl-mini-fill" style="width:${shareW}%"></span></span></div></td>
+                    <td>${m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null ? fmtUsd(m.apiEquivalentUsd, 'ok', loc) : t(loc, 'unpriced')}</td>
                   </tr>`;
                 })
                 .join('')}
             </tbody>
           </table></div>`
-        : `<div class="empty-note">${loc === 'en' ? 'No model usage recorded in this range.' : '当前时间段暂无模型调用记录'}</div>`;
+        : `<div class="empty-note">${t(loc, 'noModelUsage')}</div>`;
 
     const topConversations = localUsage.topConversations ?? [];
     const canJump = Boolean(transport.navigateConversation);
@@ -1082,22 +1090,22 @@ export function createDashboardController(transport: DashboardTransport) {
                     <td>${titleCell}</td>
                     <td class="cell-muted">${fmtShortDateTime(c.lastActivityMs)}</td>
                     <td>${c.requestCount}</td>
-                    <td>${fmtTokens(c.totalTokens)}</td>
-                    <td>${esc(fmtEstimatePct(c.estimate5h))}</td>
-                    <td>${esc(fmtEstimatePct(c.estimateWeekly))}</td>
-                    <td>${esc(fmtUsd(c.apiEquivalentUsd, c.apiEquivalentStatus))}</td>
+                    <td>${fmtTokens(c.totalTokens, loc)}</td>
+                    <td>${esc(fmtEstimatePct(c.estimate5h, loc))}</td>
+                    <td>${esc(fmtEstimatePct(c.estimateWeekly, loc))}</td>
+                    <td>${esc(fmtUsd(c.apiEquivalentUsd, c.apiEquivalentStatus, loc))}</td>
                   </tr>`;
                 })
                 .join('')}
             </tbody>
           </table></div>`
-        : `<div class="empty-note">${loc === 'en' ? 'No conversations recorded in this range.' : '当前时间段暂无会话记录'}</div>`;
+        : `<div class="empty-note">${t(loc, 'noConversations')}</div>`;
 
     const burns = payload.quotaBurns ?? {};
     const quotaCardsHtml =
       quota.groups.length > 0
         ? `<div class="quota-list">${quota.groups.map((g) => renderQuotaCard(g, generatedAtMs, loc, burns[g.key])).join('')}</div>`
-        : `<div class="empty-note">${loc === 'en' ? 'No live quota groups available.' : '暂无官方额度分组数据'}</div>`;
+        : `<div class="empty-note">${t(loc, 'noLiveQuota')}</div>`;
 
     const timelineHtml = renderQuotaTimeline(payload.quotaTimeline ?? [], loc);
 
@@ -1111,8 +1119,8 @@ export function createDashboardController(transport: DashboardTransport) {
                 <th>${esc(t(loc, 'colModel'))} (${esc(planDisplayName(activePlanKey))})</th>
                 <th>5h Token</th>
                 <th>5h API</th>
-                <th>${loc === 'en' ? 'Weekly Token' : '周 Token 基准'}</th>
-                <th>${loc === 'en' ? 'Weekly API' : '周 API 等值'}</th>
+                <th>${t(loc, 'weeklyTokenBenchmark')}</th>
+                <th>${t(loc, 'weeklyApiBenchmark')}</th>
               </tr>
             </thead>
             <tbody>
@@ -1120,26 +1128,24 @@ export function createDashboardController(transport: DashboardTransport) {
                 .map(
                   (b) => `<tr>
                     <td>${esc(b.modelName)}</td>
-                    <td>${b.fiveHourTokens ? fmtTokens(b.fiveHourTokens) : '<span class="cell-muted">—</span>'}</td>
+                    <td>${b.fiveHourTokens ? fmtTokens(b.fiveHourTokens, loc) : '<span class="cell-muted">—</span>'}</td>
                     <td>${b.fiveHourApiUsd ? `$${b.fiveHourApiUsd.toFixed(2)}` : '<span class="cell-muted">—</span>'}</td>
-                    <td>${b.weeklyTokens ? fmtTokens(b.weeklyTokens) : '<span class="cell-muted">—</span>'}</td>
+                    <td>${b.weeklyTokens ? fmtTokens(b.weeklyTokens, loc) : '<span class="cell-muted">—</span>'}</td>
                     <td>${b.weeklyApiUsd ? `$${b.weeklyApiUsd.toFixed(2)}` : '<span class="cell-muted">—</span>'}</td>
                   </tr>`,
                 )
                 .join('')}
             </tbody>
           </table></div>`
-        : `<div class="empty-note">${loc === 'en' ? 'No ModelDial benchmarks for this plan.' : '当前套餐暂无 ModelDial 对照基准'}</div>`;
+        : `<div class="empty-note">${t(loc, 'noPlanBenchmarks')}</div>`;
 
     const cal = payload.calibration;
     const cal5hReady = Boolean(cal && cal.segmentCount >= 2 && cal.observedPp >= 30);
     const calWeeklyReady = Boolean(cal && (cal.weeklySegmentCount ?? 0) >= 1 && (cal.observedWeeklyPp ?? 0) >= 15);
     const calReady = cal5hReady || calWeeklyReady;
     const calText = calReady && cal
-      ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount}/${cal.observedPp}pp)${calWeeklyReady ? ` / ${loc === 'en' ? 'Wk' : '周'} ×${(cal.factorWeekly ?? 1).toFixed(3)}` : ''}`
-      : loc === 'en'
-        ? `Collecting (need 2 seg & 30pp; ${cal?.segmentCount ?? 0} seg / ${cal?.observedPp ?? 0}pp)`
-        : `采样积累中 (${cal?.segmentCount ?? 0}/2 段, ${cal?.observedPp ?? 0}/30 pp)`;
+      ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount}/${cal.observedPp}pp)${calWeeklyReady ? ` / ${t(loc, 'weeklyShort')} ×${(cal.factorWeekly ?? 1).toFixed(3)}` : ''}`
+      : t(loc, 'collectingCalibration', { segments: cal?.segmentCount ?? 0, points: cal?.observedPp ?? 0 });
     const calRecords = cal?.records ?? [];
     const calDetailsTableHtml =
       state.calDetailsOpen
@@ -1160,7 +1166,7 @@ export function createDashboardController(transport: DashboardTransport) {
                       .map(
                         (r) => `<tr>
                           <td>${esc(r.groupLabel)}</td>
-                          <td>${r.windowKind === 'weekly' ? (loc === 'en' ? 'Weekly' : '周') : '5h'}</td>
+                          <td>${r.windowKind === 'weekly' ? t(loc, 'winWeekly') : '5h'}</td>
                           <td>${r.predictedPp.toFixed(1)} pp</td>
                           <td>${r.observedPp.toFixed(1)} pp</td>
                           <td>×${r.ratio.toFixed(2)}</td>
@@ -1169,15 +1175,15 @@ export function createDashboardController(transport: DashboardTransport) {
                       .join('')}
                   </tbody>
                 </table></div>`
-              : `<div class="empty-note">${loc === 'en' ? 'No clean calibration segments recorded yet.' : '暂未采集到可用于校准的干净分段'}</div>`
+              : `<div class="empty-note">${t(loc, 'noCalibrationSegments')}</div>`
           }</div>`
         : '';
 
     const mdStateLabel =
       payload.modelDial.status === 'live'
-        ? loc === 'en' ? 'Live synced' : '已同步'
+        ? t(loc, 'syncLive')
         : payload.modelDial.status === 'snapshot'
-          ? loc === 'en' ? 'Built-in snapshot' : '内置快照'
+          ? t(loc, 'syncBuiltin')
           : payload.modelDial.status;
     const upd = payload.update;
     const updBadge = upd?.hasUpdate && upd.latestVersion
@@ -1211,7 +1217,7 @@ export function createDashboardController(transport: DashboardTransport) {
             </div>
             ${compBarHtml}
             ${topModelsBarsHtml}
-            ${renderDailyChart(localUsage.dailyBuckets)}
+            ${renderDailyChart(localUsage.dailyBuckets, loc)}
           </section>
         </div>
       `;
@@ -1240,7 +1246,7 @@ export function createDashboardController(transport: DashboardTransport) {
             <button type="button" class="btn btn-ghost" data-action="tab" data-tab="settings">${esc(t(loc, 'benchmarksLink'))}</button>
           </div>
           ${timelineHtml}
-          ${quotaDeltas.length > 0 ? `<div class="delta-list">${quotaDeltas.map(renderDeltaRow).join('')}</div>` : `<div class="empty-note">${loc === 'en' ? 'No quota sampling deltas recorded in this range.' : '当前账号在该区间暂无采样变化记录'}</div>`}
+          ${quotaDeltas.length > 0 ? `<div class="delta-list">${quotaDeltas.map((delta) => renderDeltaRow(delta, loc)).join('')}</div>` : `<div class="empty-note">${t(loc, 'noQuotaDeltas')}</div>`}
         </section>
       `;
     } else {
@@ -1260,7 +1266,7 @@ export function createDashboardController(transport: DashboardTransport) {
                   <span class="setting-desc">${esc(t(loc, 'prefPlanDesc'))}</span>
                 </div>
                 <select id="ui-plan-select" class="field-input setting-control">
-                  <option value="auto" ${payload.preferences.planKey === null ? 'selected' : ''}>${loc === 'en' ? 'Auto' : '自动识别'} (${esc(planDisplayName(payload.detectedPlanKey))})</option>
+                  <option value="auto" ${payload.preferences.planKey === null ? 'selected' : ''}>${t(loc, 'autoDetect')} (${esc(planDisplayName(payload.detectedPlanKey))})</option>
                   <option value="pro" ${payload.preferences.planKey === 'pro' ? 'selected' : ''}>AI Pro ($19.99)</option>
                   <option value="ultra5x" ${payload.preferences.planKey === 'ultra5x' ? 'selected' : ''}>AI Ultra 5× ($99.99)</option>
                   <option value="ultra20x" ${payload.preferences.planKey === 'ultra20x' ? 'selected' : ''}>AI Ultra 20× ($199.99)</option>
@@ -1282,7 +1288,7 @@ export function createDashboardController(transport: DashboardTransport) {
                   <span class="setting-desc">${esc(t(loc, 'prefInlineModeDesc'))}</span>
                 </div>
                 <select id="ui-inline-mode-select" class="field-input setting-control">
-                  <option value="both" ${(payload.preferences.inlineDisplayMode ?? 'both') === 'both' ? 'selected' : ''}>${esc(t(loc, 'bothMode'))} (5h / ${loc === 'en' ? 'Wk' : '周'})</option>
+                  <option value="both" ${(payload.preferences.inlineDisplayMode ?? 'both') === 'both' ? 'selected' : ''}>${esc(t(loc, 'bothMode'))} (5h / ${t(loc, 'weeklyShort')})</option>
                   <option value="5h" ${payload.preferences.inlineDisplayMode === '5h' ? 'selected' : ''}>5h</option>
                   <option value="weekly" ${payload.preferences.inlineDisplayMode === 'weekly' ? 'selected' : ''}>${esc(t(loc, 'winWeekly'))}</option>
                 </select>
@@ -1306,7 +1312,7 @@ export function createDashboardController(transport: DashboardTransport) {
                 </div>
                 <select id="ui-locale-select" class="field-input setting-control">
                   <option value="auto" ${curLocale === 'auto' ? 'selected' : ''}>${esc(t(loc, 'localeAuto'))}</option>
-                  <option value="zh" ${curLocale === 'zh' ? 'selected' : ''}>简体中文</option>
+                  <option value="zh" ${curLocale === 'zh' ? 'selected' : ''}>${t(loc, 'localeChinese')}</option>
                   <option value="en" ${curLocale === 'en' ? 'selected' : ''}>English</option>
                 </select>
               </div>
@@ -1537,6 +1543,16 @@ export function createDashboardController(transport: DashboardTransport) {
         const dk = target.dataset.day || '';
         state.selectedDayKey = state.selectedDayKey === dk ? null : dk;
         render();
+      } else if (action === 'drilldown-day') {
+        const dayKey = target.dataset.day || '';
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) return;
+        const day = new Date(`${dayKey}T00:00:00`);
+        const startMs = day.getTime();
+        const endMs = day.setHours(24, 0, 0, 0) - 1;
+        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs) return;
+        state.customStartInput = toDatetimeLocalValue(startMs);
+        state.customEndInput = toDatetimeLocalValue(endMs);
+        void queryCustomRange(startMs, endMs);
       } else if (action === 'clear-day') {
         state.selectedDayKey = null;
         render();

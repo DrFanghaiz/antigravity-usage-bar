@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { createHash, type Hash } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -19,7 +20,7 @@ import type {
   TurnUsageSummary,
   UsageRecord,
 } from '../shared/types.js';
-import { estimateQuotaUsage } from './modelDial.js';
+import { estimateQuotaUsage, type PoolCalibration } from './modelDial.js';
 import {
   calculateApiEquivalentUsd,
   GOOGLE_AI_STUDIO_PRICING_SOURCE,
@@ -66,7 +67,7 @@ const KNOWN_MODEL_ENUMS = new Map<number, string>([
 export const LOCAL_USAGE_SOURCE = 'Antigravity 本机对话数值记录 (~/.gemini/antigravity/conversations/*.db)';
 const VALID_CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const USER_INPUT_STEP_TYPE = 14;
-const MAX_FILE_CACHE_ENTRIES = 200;
+const MAX_FILE_CACHE_ENTRIES = 600;
 
 interface SqliteStatement {
   all: (...args: unknown[]) => Array<Record<string, unknown>>;
@@ -75,6 +76,7 @@ interface SqliteStatement {
 interface SqliteDatabase {
   exec: (sql: string) => void;
   prepare: (sql: string) => SqliteStatement;
+  function: (name: string, options: { varargs: boolean }, fn: (...values: unknown[]) => number) => void;
   close: () => void;
 }
 
@@ -154,6 +156,13 @@ function listLocalDatesInRange(startMs: number, endMs: number): string[] {
   return out;
 }
 
+interface DbFile {
+  path: string;
+  conversationId: string;
+  stamp: string;
+  maxMtimeMs: number;
+}
+
 interface ParsedDbData {
   stamp: string;
   cascadeId: string;
@@ -161,6 +170,19 @@ interface ParsedDbData {
   stepTimes: Map<number, number>;
   records: UsageRecord[];
   missingTimestampCount: number;
+  lastStepIdx: number | null;
+  lastGenIdx: number | null;
+  stepHash: Hash;
+  genHash: Hash;
+  genUsageIds: Set<string>;
+  genRecords: UsageRecord[];
+  stepUsageCandidates: UsageRecord[];
+  hasUnresolvedSteps: boolean;
+}
+
+interface ConversationFiles {
+  primary: ParsedDbData | null;
+  children: ParsedDbData[];
 }
 
 interface AggregatedUsage {
@@ -177,7 +199,21 @@ interface AggregatedUsage {
   dailyBuckets: DailyUsageBucket[];
 }
 
-function aggregateRecords(records: UsageRecord[], dateKeys: string[] = []): AggregatedUsage {
+export function collectRangeRecords(
+  records: Iterable<UsageRecord>,
+  startMs: number,
+  endMs: number,
+): UsageRecord[] {
+  const dedup = new Map<string, UsageRecord>();
+  for (const rec of records) {
+    if (rec.timestampMs <= startMs || rec.timestampMs > endMs) continue;
+    const previous = dedup.get(rec.id);
+    if (!previous || rec.totalTokens > previous.totalTokens) dedup.set(rec.id, rec);
+  }
+  return [...dedup.values()];
+}
+
+export function aggregateRecords(records: UsageRecord[], dateKeys: string[] = []): AggregatedUsage {
   const modelMap = new Map<string, ModelUsageSummary>();
   const dayMap = new Map<string, DailyUsageBucket>();
   for (const dateKey of dateKeys) {
@@ -328,6 +364,15 @@ export class LocalUsageReader {
   private readonly appDataDir: string;
   private readonly conversationsDir: string;
   private readonly fileCache = new Map<string, ParsedDbData>();
+  private readonly indexedFiles = new Map<string, DbFile & { cascadeId: string; lastActivityMs?: number }>();
+  private readonly childrenByCascadeId = new Map<string, Set<string>>();
+  private heatmapCache: {
+    startMs: number;
+    fingerprint: string;
+    computedThroughMs: number;
+    validUntilMs: number;
+    buckets: HeatmapBucket[];
+  } | null = null;
   private titleCache: { stamp: string; titles: Map<string, string> } | null = null;
 
   constructor(appDataDir = join(homedir(), '.gemini', 'antigravity')) {
@@ -390,16 +435,53 @@ export class LocalUsageReader {
     return parts.join('|');
   }
 
-  private maxMtimeWithWal(dbPath: string): number {
-    const s = statSync(dbPath);
-    let maxMtime = s.mtimeMs;
-    try {
-      const walStat = statSync(`${dbPath}-wal`);
-      if (walStat.mtimeMs > maxMtime) maxMtime = walStat.mtimeMs;
-    } catch {
-      // No WAL file
+  private listConversationFiles(): { files: DbFile[]; unreadableFiles: number } {
+    const names = new Set(readdirSync(this.conversationsDir));
+    const files: DbFile[] = [];
+    const livePaths = new Set<string>();
+    let unreadableFiles = 0;
+    for (const name of names) {
+      if (!/^[\w-]+\.db$/.test(name)) continue;
+      const path = join(this.conversationsDir, name);
+      livePaths.add(path);
+      try {
+        const db = statSync(path);
+        const wal = names.has(`${name}-wal`) ? statSync(`${path}-wal`, { throwIfNoEntry: false }) : undefined;
+        files.push({
+          path,
+          conversationId: name.slice(0, -3),
+          stamp: `${db.mtimeMs}:${db.size}|${wal ? `${wal.mtimeMs}:${wal.size}` : ''}`,
+          maxMtimeMs: Math.max(db.mtimeMs, wal?.mtimeMs ?? 0),
+        });
+      } catch {
+        unreadableFiles++;
+      }
     }
-    return maxMtime;
+    for (const path of this.indexedFiles.keys()) {
+      if (!livePaths.has(path)) this.unindexFile(path);
+    }
+    for (const path of this.fileCache.keys()) {
+      if (!livePaths.has(path)) this.fileCache.delete(path);
+    }
+    return { files, unreadableFiles };
+  }
+
+  private unindexFile(path: string): void {
+    const previous = this.indexedFiles.get(path);
+    if (!previous) return;
+    const children = this.childrenByCascadeId.get(previous.cascadeId);
+    children?.delete(path);
+    if (children?.size === 0) this.childrenByCascadeId.delete(previous.cascadeId);
+    this.indexedFiles.delete(path);
+  }
+
+  private indexFile(file: DbFile, cascadeId: string, lastActivityMs?: number): void {
+    this.unindexFile(file.path);
+    this.indexedFiles.set(file.path, { ...file, cascadeId, lastActivityMs });
+    if (cascadeId === file.conversationId) return;
+    const children = this.childrenByCascadeId.get(cascadeId) ?? new Set<string>();
+    children.add(file.path);
+    this.childrenByCascadeId.set(cascadeId, children);
   }
 
   private setCacheEntry(dbPath: string, data: ParsedDbData): void {
@@ -412,12 +494,21 @@ export class LocalUsageReader {
     }
   }
 
+  private readCascadeId(db: SqliteDatabase, conversationId: string): string {
+    try {
+      const meta = db.prepare('SELECT cascade_id FROM trajectory_meta LIMIT 1').all()[0];
+      if (typeof meta?.cascade_id === 'string' && meta.cascade_id.trim()) return meta.cascade_id.trim();
+    } catch (error) {
+      if (!(error instanceof Error) || !/no such (table: trajectory_meta|column: cascade_id)/.test(error.message)) throw error;
+    }
+    return conversationId;
+  }
+
   private readConversationDb(
     DatabaseSync: DatabaseSyncConstructor,
-    dbPath: string,
-    conversationId: string,
+    file: DbFile,
   ): ParsedDbData {
-    const stamp = this.fileStamp(dbPath);
+    const { path: dbPath, conversationId, stamp } = file;
     const cached = this.fileCache.get(dbPath);
     if (cached && cached.stamp === stamp) {
       this.fileCache.delete(dbPath);
@@ -428,33 +519,59 @@ export class LocalUsageReader {
     let db: SqliteDatabase | undefined;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
-      db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000;');
+      db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000; BEGIN;');
 
-      let cascadeId = conversationId;
-      try {
-        const metaRow = db.prepare('SELECT cascade_id FROM trajectory_meta LIMIT 1').all()[0];
-        if (typeof metaRow?.cascade_id === 'string' && metaRow.cascade_id.trim()) {
-          cascadeId = metaRow.cascade_id.trim();
+      const cascadeId = this.readCascadeId(db, conversationId);
+
+      let hash = createHash('sha256');
+      const hashRow = (...values: unknown[]): number => {
+        for (const value of values) {
+          if (value instanceof Uint8Array) {
+            hash.update(`b${value.length}:`).update(value);
+          } else {
+            const encoded = JSON.stringify(value);
+            hash.update(`j${encoded.length}:`).update(encoded);
+          }
         }
-      } catch {
-        // Ignore if trajectory_meta missing
+        return 1;
+      };
+      const stepQuery = 'SELECT idx, step_type, metadata FROM steps';
+      const genQuery = 'SELECT idx, data FROM gen_metadata';
+      let append = false;
+      if (cached && cached.cascadeId === cascadeId) {
+        const stepMax = db.prepare('SELECT MAX(idx) AS idx FROM steps').all()[0].idx as number | null;
+        const genMax = db.prepare('SELECT MAX(idx) AS idx FROM gen_metadata').all()[0].idx as number | null;
+        const newSteps = stepMax !== null && (cached.lastStepIdx === null || stepMax > cached.lastStepIdx);
+        const newGen = genMax !== null && (cached.lastGenIdx === null || genMax > cached.lastGenIdx);
+        // Verify the old rows in the same snapshot before reusing their decoded data.
+        db.function('antibar_hash_row', { varargs: true }, hashRow);
+        const prefixMatches = (query: string, columns: string, lastIdx: number | null, oldHash: Hash): boolean => {
+          if (lastIdx === null) return true;
+          hash = createHash('sha256');
+          db!.prepare(`SELECT count(antibar_hash_row(${columns})) FROM (${query} WHERE idx <= ? ORDER BY idx LIMIT -1)`).all(lastIdx);
+          return hash.digest('hex') === oldHash.copy().digest('hex');
+        };
+        append = (newSteps || newGen) &&
+          !(newSteps && cached.hasUnresolvedSteps) &&
+          prefixMatches(stepQuery, 'idx, step_type, metadata', cached.lastStepIdx, cached.stepHash) &&
+          prefixMatches(genQuery, 'idx, data', cached.lastGenIdx, cached.genHash);
       }
-
-      const stepTimes = new Map<number, number>();
-      const userStepIndices: number[] = [];
-      const stepUsageCandidates: Array<{
-        responseId: string;
-        stepIndex: number;
-        timestampMs: number;
-        model: string;
-        inputTokens: number;
-        cacheReadTokens: number;
-        outputTokens: number;
-        thinkingTokens: number;
-        totalTokens: number;
-      }> = [];
-      for (const row of db.prepare('SELECT idx, step_type, metadata FROM steps ORDER BY idx').all()) {
+      const previous = append ? cached : undefined;
+      let lastStepIdx = previous?.lastStepIdx ?? null;
+      let lastGenIdx = previous?.lastGenIdx ?? null;
+      const stepHash = previous?.stepHash.copy() ?? createHash('sha256');
+      const genHash = previous?.genHash.copy() ?? createHash('sha256');
+      const stepTimes = new Map(previous?.stepTimes);
+      const userStepIndices = previous?.userStepIndices.slice() ?? [];
+      const stepUsageCandidates = previous?.stepUsageCandidates.slice() ?? [];
+      const stepRows = lastStepIdx === null
+        ? db.prepare(`${stepQuery} ORDER BY idx`).all()
+        : db.prepare(`${stepQuery} WHERE idx > ? ORDER BY idx`).all(lastStepIdx);
+      hash = stepHash;
+      for (const row of stepRows) {
+        hashRow(row.idx, row.step_type, row.metadata);
         if (typeof row.idx !== 'number') continue;
+        lastStepIdx = row.idx;
         if (row.step_type === USER_INPUT_STEP_TYPE) {
           userStepIndices.push(row.idx);
         }
@@ -480,7 +597,8 @@ export class LocalUsageReader {
                   const modelEnum = protoFirstNumber(u, 1, 0);
                   const model = KNOWN_MODEL_ENUMS.get(modelEnum) || (modelEnum ? `model-${modelEnum}` : 'unknown');
                   stepUsageCandidates.push({
-                    responseId,
+                    id: responseId,
+                    conversationId,
                     stepIndex: row.idx,
                     timestampMs: createdMs,
                     model,
@@ -501,12 +619,20 @@ export class LocalUsageReader {
         }
       }
 
-      const records: UsageRecord[] = [];
-      const genUsageIds = new Set<string>();
-      let missingTimestampCount = 0;
+      const genRecords = previous?.genRecords.slice() ?? [];
+      const genUsageIds = new Set(previous?.genUsageIds);
+      let missingTimestampCount = previous?.missingTimestampCount ?? 0;
+      let hasUnresolvedSteps = previous?.hasUnresolvedSteps ?? false;
 
-      for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all()) {
-        if (typeof row.idx !== 'number' || !(row.data instanceof Uint8Array)) continue;
+      const genRows = lastGenIdx === null
+        ? db.prepare(`${genQuery} ORDER BY idx`).all()
+        : db.prepare(`${genQuery} WHERE idx > ? ORDER BY idx`).all(lastGenIdx);
+      hash = genHash;
+      for (const row of genRows) {
+        hashRow(row.idx, row.data);
+        if (typeof row.idx !== 'number') continue;
+        lastGenIdx = row.idx;
+        if (!(row.data instanceof Uint8Array)) continue;
         try {
           const gen = decodeProtoFields(row.data);
           const chat = protoNested(gen, 1);
@@ -533,6 +659,7 @@ export class LocalUsageReader {
           const timestamps = stepIndices
             .map((si) => stepTimes.get(si))
             .filter((t): t is number => typeof t === 'number' && Number.isFinite(t));
+          if (timestamps.length < stepIndices.length) hasUnresolvedSteps = true;
 
           if (timestamps.length === 0) {
             if (totalTokens > 0) missingTimestampCount++;
@@ -545,7 +672,7 @@ export class LocalUsageReader {
           const executionId = protoString(gen, 4);
           const id = requestId || usageResponseId || `${conversationId}:${executionId}:${row.idx}:${timestampMs}`;
 
-          records.push({
+          genRecords.push({
             id,
             conversationId,
             stepIndex,
@@ -563,21 +690,12 @@ export class LocalUsageReader {
       }
 
       // Include step-only LLM calls (e.g. context compaction step_type=23) not duplicated in gen_metadata
+      const records = genRecords.slice();
+      const seenIds = new Set(genUsageIds);
       for (const cand of stepUsageCandidates) {
-        if (genUsageIds.has(cand.responseId)) continue;
-        genUsageIds.add(cand.responseId);
-        records.push({
-          id: cand.responseId,
-          conversationId,
-          stepIndex: cand.stepIndex,
-          timestampMs: cand.timestampMs,
-          model: cand.model,
-          inputTokens: cand.inputTokens,
-          cacheReadTokens: cand.cacheReadTokens,
-          outputTokens: cand.outputTokens,
-          thinkingTokens: cand.thinkingTokens,
-          totalTokens: cand.totalTokens,
-        });
+        if (seenIds.has(cand.id)) continue;
+        seenIds.add(cand.id);
+        records.push(cand);
       }
 
       const result: ParsedDbData = {
@@ -587,8 +705,18 @@ export class LocalUsageReader {
         stepTimes,
         records,
         missingTimestampCount,
+        lastStepIdx,
+        lastGenIdx,
+        stepHash,
+        genHash,
+        genUsageIds,
+        genRecords,
+        stepUsageCandidates,
+        hasUnresolvedSteps,
       };
       this.setCacheEntry(dbPath, result);
+      const lastActivityMs = records.reduce((latest, record) => Math.max(latest, record.timestampMs), 0);
+      this.indexFile(file, cascadeId, lastActivityMs);
       return result;
     } finally {
       try {
@@ -602,52 +730,75 @@ export class LocalUsageReader {
   private collectAllFilesForConversation(
     DatabaseSync: DatabaseSyncConstructor,
     conversationId: string,
-  ): { primary: ParsedDbData | null; children: ParsedDbData[] } {
+  ): ConversationFiles {
     if (!VALID_CONV_ID_RE.test(conversationId) || !existsSync(this.conversationsDir)) {
       return { primary: null, children: [] };
     }
-    const primaryPath = join(this.conversationsDir, `${conversationId}.db`);
-    let primary: ParsedDbData | null = null;
-    if (existsSync(primaryPath)) {
+    let files: DbFile[];
+    try {
+      ({ files } = this.listConversationFiles());
+    } catch {
+      return { primary: null, children: [] };
+    }
+    const primaryFile = files.find((file) => file.conversationId === conversationId);
+    if (!primaryFile) return { primary: null, children: [] };
+    let primary: ParsedDbData;
+    try {
+      primary = this.readConversationDb(DatabaseSync, primaryFile);
+    } catch {
+      return { primary: null, children: [] };
+    }
+
+    for (const file of files) {
+      if (this.indexedFiles.get(file.path)?.stamp === file.stamp) continue;
+      let db: SqliteDatabase | undefined;
       try {
-        primary = this.readConversationDb(DatabaseSync, primaryPath, conversationId);
+        db = new DatabaseSync(file.path, { readOnly: true });
+        db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000;');
+        this.indexFile(file, this.readCascadeId(db, file.conversationId));
       } catch {
-        primary = null;
+        this.unindexFile(file.path);
+      } finally {
+        db?.close();
       }
     }
 
     const children: ParsedDbData[] = [];
-    if (!primary) return { primary: null, children };
-
-    // Also include any child subagent DBs referencing this conversation's cascade_id
-    const primaryMinTs = primary.stepTimes.size > 0 ? Math.min(...primary.stepTimes.values()) : 0;
-    try {
-      for (const fileName of readdirSync(this.conversationsDir)) {
-        if (!/^[\w-]+\.db$/.test(fileName)) continue;
-        const id = fileName.slice(0, -3);
-        if (id === conversationId) continue;
-        const dbPath = join(this.conversationsDir, fileName);
-        if (primaryMinTs > 0) {
-          try {
-            if (this.maxMtimeWithWal(dbPath) < primaryMinTs - 60_000) continue;
-          } catch {
-            continue;
-          }
-        }
-        try {
-          const parsed = this.readConversationDb(DatabaseSync, dbPath, id);
-          if (parsed.cascadeId === conversationId) {
-            children.push(parsed);
-          }
-        } catch {
-          // Ignore unreadable sibling db
-        }
+    const childPaths = this.childrenByCascadeId.get(conversationId);
+    for (const file of files) {
+      if (!childPaths?.has(file.path)) continue;
+      try {
+        const child = this.readConversationDb(DatabaseSync, file);
+        if (child.cascadeId === conversationId) children.push(child);
+      } catch {
+        // Ignore unreadable child DBs.
       }
+    }
+    return { primary, children };
+  }
+
+  collectRecordsInRange(startMs: number, endMs: number): UsageRecord[] {
+    const DatabaseSync = getDatabaseSync();
+    if (!DatabaseSync || !existsSync(this.conversationsDir)) return [];
+    let files: DbFile[];
+    try {
+      ({ files } = this.listConversationFiles());
     } catch {
-      // Ignore readdir failure
+      return [];
     }
 
-    return { primary, children };
+    const records: UsageRecord[] = [];
+    for (const file of files) {
+      if (file.maxMtimeMs < startMs - 60_000) continue;
+      try {
+        for (const rec of this.readConversationDb(DatabaseSync, file).records) {
+          if (rec.timestampMs > startMs && rec.timestampMs <= endMs) records.push(rec);
+        }
+      } catch {
+        // Continue with the readable DBs.
+      }
+    }
+    return records;
   }
 
   summarizeRange(
@@ -660,6 +811,7 @@ export class LocalUsageReader {
     calibration5hFactor = 1,
     skipExtras = false,
     calibrationWeeklyFactor = 1,
+    poolCalibration?: PoolCalibration,
   ): RangeUsageSummary {
     const pricingSource = `${GOOGLE_AI_STUDIO_PRICING_SOURCE} (核对 ${PRICING_VERIFIED_AT})`;
     const DatabaseSync = getDatabaseSync();
@@ -688,9 +840,10 @@ export class LocalUsageReader {
       );
     }
 
-    let dbFiles: string[];
+    let files: DbFile[];
+    let unreadableFiles: number;
     try {
-      dbFiles = readdirSync(this.conversationsDir).filter((name) => /^[\w-]+\.db$/.test(name));
+      ({ files, unreadableFiles } = this.listConversationFiles());
     } catch {
       return emptyUnavailableSummary(
         preset,
@@ -703,13 +856,6 @@ export class LocalUsageReader {
       );
     }
 
-    const livePaths = new Set(dbFiles.map((name) => join(this.conversationsDir, name)));
-    for (const cachedPath of Array.from(this.fileCache.keys())) {
-      if (!livePaths.has(cachedPath)) {
-        this.fileCache.delete(cachedPath);
-      }
-    }
-
     const nowRefMs = Math.max(endMs, Date.now());
     const gridStartDate = new Date(nowRefMs);
     const curDow = gridStartDate.getDay(); // 0 (Sun) .. 6 (Sat)
@@ -717,43 +863,51 @@ export class LocalUsageReader {
     gridStartDate.setHours(0, 0, 0, 0);
     gridStartDate.setDate(gridStartDate.getDate() - diffToMon - 31 * 7);
     const heatmapStartMs = gridStartDate.getTime();
-    const scanCutoffMs = (skipExtras ? startMs : Math.min(startMs, heatmapStartMs)) - 60_000;
+    const fingerprint = skipExtras ? '' : JSON.stringify(files.map((file) => [file.conversationId, file.stamp]));
+    const cachedHeatmap = !skipExtras && unreadableFiles === 0 &&
+      this.heatmapCache?.startMs === heatmapStartMs &&
+      this.heatmapCache.fingerprint === fingerprint &&
+      nowRefMs >= this.heatmapCache.computedThroughMs &&
+      nowRefMs < this.heatmapCache.validUntilMs
+      ? this.heatmapCache
+      : null;
+    const buildHeatmap = !skipExtras && !cachedHeatmap;
+    const heatmapCutoffMs = heatmapStartMs - 60_000;
+    const rangeCutoffMs = startMs - 60_000;
+    const nextDay = new Date(nowRefMs);
+    nextDay.setHours(24, 0, 0, 0);
+    let heatmapValidUntilMs = nextDay.getTime();
 
     const dedup = new Map<string, UsageRecord>();
     const heatmapDedup = new Map<string, UsageRecord>();
     const dbCascadeMap = new Map<string, string>();
     let scannedFiles = 0;
-    let unreadableFiles = 0;
     let missingTimestampRecords = 0;
 
-    for (const fileName of dbFiles) {
-      const dbPath = join(this.conversationsDir, fileName);
+    for (const file of files) {
+      const indexed = this.indexedFiles.get(file.path);
+      const lastActivityMs = indexed?.stamp === file.stamp ? indexed.lastActivityMs : undefined;
+      const scanRange = file.maxMtimeMs >= rangeCutoffMs ||
+        (!skipExtras && file.maxMtimeMs >= heatmapCutoffMs && (lastActivityMs ?? Infinity) > startMs);
+      const scanHeatmap = buildHeatmap && file.maxMtimeMs >= heatmapCutoffMs;
+      if (!scanRange && !scanHeatmap) continue;
       try {
-        if (this.maxMtimeWithWal(dbPath) < scanCutoffMs) continue;
-      } catch {
-        unreadableFiles++;
-        continue;
-      }
-
-      try {
-        const convId = fileName.slice(0, -3);
-        const res = this.readConversationDb(DatabaseSync, dbPath, convId);
+        const res = this.readConversationDb(DatabaseSync, file);
         scannedFiles++;
-        dbCascadeMap.set(convId, res.cascadeId || convId);
+        dbCascadeMap.set(file.conversationId, res.cascadeId);
         missingTimestampRecords += res.missingTimestampCount;
         for (const rec of res.records) {
-          if (rec.timestampMs > startMs && rec.timestampMs <= endMs) {
+          if (scanRange && rec.timestampMs > startMs && rec.timestampMs <= endMs) {
             const existing = dedup.get(rec.id);
-            if (!existing || rec.totalTokens > existing.totalTokens) {
-              dedup.set(rec.id, rec);
-            }
+            if (!existing || rec.totalTokens > existing.totalTokens) dedup.set(rec.id, rec);
           }
-          if (!skipExtras && rec.timestampMs >= heatmapStartMs && rec.timestampMs <= nowRefMs) {
-            const existingHm = heatmapDedup.get(rec.id);
-            if (!existingHm || rec.totalTokens > existingHm.totalTokens) {
-              heatmapDedup.set(rec.id, rec);
-            }
+          if (!scanHeatmap || rec.timestampMs < heatmapStartMs) continue;
+          if (rec.timestampMs > nowRefMs) {
+            heatmapValidUntilMs = Math.min(heatmapValidUntilMs, rec.timestampMs);
+            continue;
           }
+          const existing = heatmapDedup.get(rec.id);
+          if (!existing || rec.totalTokens > existing.totalTokens) heatmapDedup.set(rec.id, rec);
         }
       } catch {
         unreadableFiles++;
@@ -775,8 +929,8 @@ export class LocalUsageReader {
     const records = Array.from(dedup.values());
     const dateKeys = listLocalDatesInRange(startMs, endMs);
     const agg = aggregateRecords(records, dateKeys);
-    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor);
-    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor);
+    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
+    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
     const estimate = windowKind === 'weekly' ? estimateWeekly : estimate5h;
 
     if (skipExtras) {
@@ -823,8 +977,8 @@ export class LocalUsageReader {
       for (const bucket of agg.dailyBuckets) {
         const dayRecs = recordsByDay.get(bucket.dateKey) ?? [];
         const dayModels = dayRecs.length > 0 ? aggregateRecords(dayRecs).models : [];
-        bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0, calibration5hFactor);
-        bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0, calibrationWeeklyFactor);
+        bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0, calibration5hFactor, poolCalibration);
+        bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0, calibrationWeeklyFactor, poolCalibration);
       }
     }
 
@@ -851,6 +1005,7 @@ export class LocalUsageReader {
         windowKind,
         true,
         windowKind === '5h' ? calibration5hFactor : calibrationWeeklyFactor,
+        poolCalibration,
       );
       const midPct =
         bEst.minPercent !== null && bEst.maxPercent !== null
@@ -866,41 +1021,55 @@ export class LocalUsageReader {
       };
     });
 
-    // Build 12-week Mon-aligned heatmap buckets ending at nowRefMs
-    const heatmapKeys = listLocalDatesInRange(heatmapStartMs, nowRefMs);
-    const heatmapMap = new Map<string, HeatmapBucket>();
-    for (const dk of heatmapKeys) {
-      heatmapMap.set(dk, { dateKey: dk, requestCount: 0, totalTokens: 0, apiEquivalentUsd: 0 });
-    }
-    for (const rec of heatmapDedup.values()) {
-      const dk = localDateKey(rec.timestampMs);
-      const hb = heatmapMap.get(dk);
-      if (!hb) continue;
-      hb.requestCount += 1;
-      hb.totalTokens += rec.totalTokens;
-      const eq = calculateApiEquivalentUsd(rec.model, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
-      if (eq) {
-        hb.apiEquivalentUsd += eq.usd;
+    let heatmapBuckets = cachedHeatmap?.buckets ?? [];
+    if (buildHeatmap) {
+      const heatmapKeys = listLocalDatesInRange(heatmapStartMs, nowRefMs);
+      const heatmapMap = new Map<string, HeatmapBucket>();
+      for (const dk of heatmapKeys) {
+        heatmapMap.set(dk, { dateKey: dk, requestCount: 0, totalTokens: 0, apiEquivalentUsd: 0 });
+      }
+      for (const rec of heatmapDedup.values()) {
+        const dk = localDateKey(rec.timestampMs);
+        const hb = heatmapMap.get(dk);
+        if (!hb) continue;
+        hb.requestCount += 1;
+        hb.totalTokens += rec.totalTokens;
+        const eq = calculateApiEquivalentUsd(rec.model, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+        if (eq) {
+          hb.apiEquivalentUsd += eq.usd;
+        }
+      }
+      heatmapBuckets = Array.from(heatmapMap.values()).map((b) => ({
+        ...b,
+        apiEquivalentUsd: Number(b.apiEquivalentUsd.toFixed(4)),
+      }));
+      if (unreadableFiles === 0) {
+        this.heatmapCache = {
+          startMs: heatmapStartMs,
+          fingerprint,
+          computedThroughMs: nowRefMs,
+          validUntilMs: heatmapValidUntilMs,
+          buckets: heatmapBuckets,
+        };
       }
     }
-    const heatmapBuckets: HeatmapBucket[] = Array.from(heatmapMap.values()).map((b) => ({
-      ...b,
-      apiEquivalentUsd: Number(b.apiEquivalentUsd.toFixed(4)),
-    }));
 
-    const byRootConv = new Map<string, { recs: UsageRecord[]; lastActivityMs: number }>();
+    const byRootConv = new Map<string, { recs: UsageRecord[]; totalTokens: number; lastActivityMs: number }>();
     for (const rec of records) {
       const rootId = dbCascadeMap.get(rec.conversationId) ?? rec.conversationId;
       const entry = byRootConv.get(rootId);
       if (entry) {
         entry.recs.push(rec);
+        entry.totalTokens += rec.totalTokens;
         if (rec.timestampMs > entry.lastActivityMs) entry.lastActivityMs = rec.timestampMs;
       } else {
-        byRootConv.set(rootId, { recs: [rec], lastActivityMs: rec.timestampMs });
+        byRootConv.set(rootId, { recs: [rec], totalTokens: rec.totalTokens, lastActivityMs: rec.timestampMs });
       }
     }
     const convTitles = this.loadConversationTitles(DatabaseSync);
     const topConversations: ConversationRankItem[] = Array.from(byRootConv.entries())
+      .sort(([, a], [, b]) => b.totalTokens - a.totalTokens || b.lastActivityMs - a.lastActivityMs)
+      .slice(0, 8)
       .map(([conversationId, entry]) => {
         const convAgg = aggregateRecords(entry.recs);
         return {
@@ -910,13 +1079,11 @@ export class LocalUsageReader {
           totalTokens: convAgg.totalTokens,
           apiEquivalentUsd: convAgg.apiEquivalentUsd,
           apiEquivalentStatus: convAgg.apiEquivalentStatus,
-          estimate5h: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, '5h', entry.recs.length > 0, calibration5hFactor),
-          estimateWeekly: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, 'weekly', entry.recs.length > 0, calibrationWeeklyFactor),
+          estimate5h: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, '5h', true, calibration5hFactor, poolCalibration),
+          estimateWeekly: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, 'weekly', true, calibrationWeeklyFactor, poolCalibration),
           lastActivityMs: entry.lastActivityMs,
         };
-      })
-      .sort((a, b) => b.totalTokens - a.totalTokens || b.lastActivityMs - a.lastActivityMs)
-      .slice(0, 8);
+      });
 
     return {
       preset,
@@ -958,9 +1125,57 @@ export class LocalUsageReader {
     displayMode: InlineDisplayMode = 'both',
     calibration5hFactor = 1,
     calibrationWeeklyFactor = 1,
+    poolCalibration?: PoolCalibration,
   ): ConversationUsageSummary {
+    return this.summarizeConversationBundle(
+      conversationId, [], benchmarkEntries, planKey, windowKind, displayMode,
+      calibration5hFactor, calibrationWeeklyFactor, false, poolCalibration,
+    ).conversation;
+  }
+
+  summarizeConversationBundle(
+    conversationId: string,
+    turnIndices: number[] = [],
+    benchmarkEntries: ModelDialBenchmarkEntry[] = [],
+    planKey: AntigravityPlanKey = 'pro',
+    windowKind: QuotaWindowKind = '5h',
+    displayMode: InlineDisplayMode = 'both',
+    calibration5hFactor = 1,
+    calibrationWeeklyFactor = 1,
+    includeAllTurns = false,
+    poolCalibration?: PoolCalibration,
+  ): { conversation: ConversationUsageSummary; turns: TurnUsageSummary[] } {
     const DatabaseSync = getDatabaseSync();
-    if (!DatabaseSync || !VALID_CONV_ID_RE.test(conversationId)) {
+    const files = DatabaseSync && VALID_CONV_ID_RE.test(conversationId)
+      ? this.collectAllFilesForConversation(DatabaseSync, conversationId)
+      : null;
+    const indices = includeAllTurns && turnIndices.length === 0
+      ? files?.primary?.userStepIndices.map((_, index) => index) ?? []
+      : turnIndices;
+    return {
+      conversation: this.buildConversationSummary(
+        conversationId, files, benchmarkEntries, planKey, windowKind, displayMode,
+        calibration5hFactor, calibrationWeeklyFactor, poolCalibration,
+      ),
+      turns: this.buildTurnSummaries(
+        indices, files, benchmarkEntries, planKey, windowKind, displayMode,
+        calibration5hFactor, calibrationWeeklyFactor, poolCalibration,
+      ),
+    };
+  }
+
+  private buildConversationSummary(
+    conversationId: string,
+    files: ConversationFiles | null,
+    benchmarkEntries: ModelDialBenchmarkEntry[],
+    planKey: AntigravityPlanKey,
+    windowKind: QuotaWindowKind,
+    displayMode: InlineDisplayMode,
+    calibration5hFactor: number,
+    calibrationWeeklyFactor: number,
+    poolCalibration?: PoolCalibration,
+  ): ConversationUsageSummary {
+    if (!files) {
       const u5 = unavailableEstimate(planKey, '5h', '无法读取会话数据库');
       const uw = unavailableEstimate(planKey, 'weekly', '无法读取会话数据库');
       return {
@@ -983,7 +1198,7 @@ export class LocalUsageReader {
       };
     }
 
-    const { primary, children } = this.collectAllFilesForConversation(DatabaseSync, conversationId);
+    const { primary, children } = files;
     if (!primary) {
       const u5 = unavailableEstimate(planKey, '5h', '未找到会话记录');
       const uw = unavailableEstimate(planKey, 'weekly', '未找到会话记录');
@@ -1016,8 +1231,8 @@ export class LocalUsageReader {
 
     const records = Array.from(dedup.values());
     const agg = aggregateRecords(records);
-    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor);
-    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor);
+    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
+    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
 
     return {
       conversationId,
@@ -1050,9 +1265,31 @@ export class LocalUsageReader {
     displayMode: InlineDisplayMode = 'both',
     calibration5hFactor = 1,
     calibrationWeeklyFactor = 1,
+    poolCalibration?: PoolCalibration,
   ): TurnUsageSummary[] {
     const DatabaseSync = getDatabaseSync();
-    if (!DatabaseSync || !VALID_CONV_ID_RE.test(conversationId)) {
+    const files = DatabaseSync && VALID_CONV_ID_RE.test(conversationId)
+      ? this.collectAllFilesForConversation(DatabaseSync, conversationId)
+      : null;
+    return this.buildTurnSummaries(
+      turnIndices, files, benchmarkEntries, planKey, windowKind, displayMode,
+      calibration5hFactor, calibrationWeeklyFactor, poolCalibration,
+    );
+  }
+
+  private buildTurnSummaries(
+    turnIndices: number[],
+    files: ConversationFiles | null,
+    benchmarkEntries: ModelDialBenchmarkEntry[],
+    planKey: AntigravityPlanKey,
+    windowKind: QuotaWindowKind,
+    displayMode: InlineDisplayMode,
+    calibration5hFactor: number,
+    calibrationWeeklyFactor: number,
+    poolCalibration?: PoolCalibration,
+  ): TurnUsageSummary[] {
+    if (turnIndices.length === 0) return [];
+    if (!files) {
       const u5 = unavailableEstimate(planKey, '5h', '无本机记录');
       const uw = unavailableEstimate(planKey, 'weekly', '无本机记录');
       return turnIndices.map((turnIndex) => ({
@@ -1072,7 +1309,7 @@ export class LocalUsageReader {
       }));
     }
 
-    const { primary, children } = this.collectAllFilesForConversation(DatabaseSync, conversationId);
+    const { primary, children } = files;
     if (!primary || primary.userStepIndices.length === 0) {
       const u5 = unavailableEstimate(planKey, '5h', '无轮次记录');
       const uw = unavailableEstimate(planKey, 'weekly', '无轮次记录');
@@ -1169,8 +1406,8 @@ export class LocalUsageReader {
       const records = Array.from(recMap.values());
       const agg = aggregateRecords(records);
       const sub = subStatsByTurn.get(turnIndex) ?? { tokens: 0, requests: 0 };
-      const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor);
-      const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor);
+      const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
+      const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
       return {
         turnIndex,
         status: records.length === 0 ? 'zero' : 'complete',

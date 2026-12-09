@@ -1,12 +1,13 @@
 import type {
   AntigravityPlanKey,
   CalibrationSampleRecord,
+  CycleSegment,
   ModelDialBenchmarkEntry,
   ModelUsageSummary,
   QuotaSample,
   QuotaWindowKind,
 } from '../shared/types.js';
-import type { LocalUsageReader } from './localUsage.js';
+import { aggregateRecords, collectRangeRecords, type LocalUsageReader } from './localUsage.js';
 import { estimateQuotaUsage } from './modelDial.js';
 import { normalizeModelKey } from './pricing.js';
 import { computeGroupDelta, type QuotaHistoryStore } from './quotaHistory.js';
@@ -125,19 +126,21 @@ export class CalibrationEngine {
     >();
     const records: CalibrationSampleRecord[] = [];
 
-    for (const [groupKey, groupSamples] of byGroup.entries()) {
+    const queries: Array<{
+      groupKey: string;
+      groupLabel: string;
+      seg: CycleSegment;
+      winKind: QuotaWindowKind;
+      queryStartMs: number;
+      queryEndMs: number;
+    }> = [];
+    let minQueryStartMs = Infinity;
+    let maxQueryEndMs = -Infinity;
+    for (const [groupKey, groupSamples] of byGroup) {
       const groupLabel = groupSamples[groupSamples.length - 1]?.groupLabel ?? groupKey;
       const delta = computeGroupDelta(groupKey, groupLabel, groupSamples, startMs, nowMs);
       let prevSegEndMs = startMs;
-      const pa = poolAcc.get(groupKey) ?? {
-        obs5h: 0,
-        pred5h: 0,
-        count5h: 0,
-        obsW: 0,
-        predW: 0,
-        countW: 0,
-      };
-      poolAcc.set(groupKey, pa);
+      poolAcc.set(groupKey, { obs5h: 0, pred5h: 0, count5h: 0, obsW: 0, predW: 0, countW: 0 });
 
       for (const seg of delta.segments) {
         const segPrevEnd = prevSegEndMs;
@@ -158,58 +161,62 @@ export class CalibrationEngine {
             ? seg.endMs - ACTIVE_END_LAG_MS
             : seg.endMs;
 
-        const res = localUsage.summarizeRange(
-          'custom',
-          queryStartMs,
-          queryEndMs,
-          benchmarkEntries,
-          planKey,
-          winKind,
-          1,
-          true,
-          1,
-        );
-        if (res.status !== 'ok' || res.models.length === 0) continue;
+        queries.push({ groupKey, groupLabel, seg, winKind, queryStartMs, queryEndMs });
+        minQueryStartMs = Math.min(minQueryStartMs, queryStartMs);
+        maxQueryEndMs = Math.max(maxQueryEndMs, queryEndMs);
+      }
+    }
 
-        const poolModels = filterModelsForPool(groupKey, res.models);
-        if (poolModels.length === 0) continue;
+    const usageRecords = queries.length > 0
+      ? localUsage.collectRecordsInRange(minQueryStartMs, maxQueryEndMs)
+      : [];
+    const modelsByRange = new Map<string, ModelUsageSummary[]>();
+    for (const { groupKey, groupLabel, seg, winKind, queryStartMs, queryEndMs } of queries) {
+      const rangeKey = `${queryStartMs}:${queryEndMs}`;
+      let models = modelsByRange.get(rangeKey);
+      if (!models) {
+        models = aggregateRecords(collectRangeRecords(usageRecords, queryStartMs, queryEndMs)).models;
+        modelsByRange.set(rangeKey, models);
+      }
+      const poolModels = filterModelsForPool(groupKey, models);
+      if (poolModels.length === 0) continue;
 
-        const baseEst = estimateQuotaUsage(poolModels, benchmarkEntries, planKey, winKind, true, 1);
-        if (baseEst.status !== 'ok' || baseEst.minPercent === null || baseEst.maxPercent === null) {
-          continue;
-        }
+      const baseEst = estimateQuotaUsage(poolModels, benchmarkEntries, planKey, winKind, true, 1);
+      if (baseEst.status !== 'ok' || baseEst.minPercent === null || baseEst.maxPercent === null) {
+        continue;
+      }
 
-        const predMid = (baseEst.minPercent + baseEst.maxPercent) / 2;
-        if (predMid < 4) continue;
-        const segRatio = seg.deltaPp / predMid;
-        if (segRatio < 0.45 || segRatio > 2.2) continue;
+      const predMid = (baseEst.minPercent + baseEst.maxPercent) / 2;
+      if (predMid < 4) continue;
+      const segRatio = seg.deltaPp / predMid;
+      if (segRatio < 0.45 || segRatio > 2.2) continue;
 
-        records.push({
-          groupKey,
-          groupLabel,
-          windowKind: winKind,
-          startMs: seg.startMs,
-          endMs: seg.endMs,
-          observedPp: Number(seg.deltaPp.toFixed(1)),
-          predictedPp: Number(predMid.toFixed(1)),
-          ratio: Number(segRatio.toFixed(2)),
-        });
+      records.push({
+        groupKey,
+        groupLabel,
+        windowKind: winKind,
+        startMs: seg.startMs,
+        endMs: seg.endMs,
+        observedPp: Number(seg.deltaPp.toFixed(1)),
+        predictedPp: Number(predMid.toFixed(1)),
+        ratio: Number(segRatio.toFixed(2)),
+      });
 
-        if (winKind === '5h') {
-          obs5h += seg.deltaPp;
-          pred5h += predMid;
-          count5h += 1;
-          pa.obs5h += seg.deltaPp;
-          pa.pred5h += predMid;
-          pa.count5h += 1;
-        } else {
-          obsWeekly += seg.deltaPp;
-          predWeekly += predMid;
-          countWeekly += 1;
-          pa.obsW += seg.deltaPp;
-          pa.predW += predMid;
-          pa.countW += 1;
-        }
+      const pa = poolAcc.get(groupKey)!;
+      if (winKind === '5h') {
+        obs5h += seg.deltaPp;
+        pred5h += predMid;
+        count5h += 1;
+        pa.obs5h += seg.deltaPp;
+        pa.pred5h += predMid;
+        pa.count5h += 1;
+      } else {
+        obsWeekly += seg.deltaPp;
+        predWeekly += predMid;
+        countWeekly += 1;
+        pa.obsW += seg.deltaPp;
+        pa.predW += predMid;
+        pa.countW += 1;
       }
     }
 

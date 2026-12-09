@@ -135,12 +135,14 @@ export function startCdpHost(
       } else if (method === 'conversation') {
         const cid = typeof params.conversationId === 'string' ? params.conversationId : '';
         result = core.getConversationSummary(cid);
-      } else if (method === 'turns') {
+      } else if (method === 'turns' || method === 'conversationBundle') {
         const cid = typeof params.conversationId === 'string' ? params.conversationId : '';
         const indices = Array.isArray(params.turnIndices)
           ? params.turnIndices.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
           : [];
-        result = core.getTurnSummaries(cid, indices);
+        result = method === 'conversationBundle'
+          ? core.getConversationBundle(cid, indices, params.includeAllTurns === true)
+          : core.getTurnSummaries(cid, indices);
       } else if (method === 'webUiUrl') {
         result = { url: getWebUiUrl() };
       } else {

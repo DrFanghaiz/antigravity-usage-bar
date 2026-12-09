@@ -516,6 +516,12 @@ function resolveTierRatios(catalogEntries: ModelDialBenchmarkEntry[]): {
   return { heavyApiRatio, heavyTokenRatio };
 }
 
+export type PoolCalibration = Record<string, { factor5h: number; factorWeekly: number }>;
+
+function isCalibrationFactor(factor: number): boolean {
+  return Number.isFinite(factor) && factor >= 0.5 && factor <= 2;
+}
+
 /**
  * Estimates quota percentage consumed against ModelDial Antigravity benchmarks.
  * Uses API compute-cost (USD) as the primary scale so high-cache-hit sessions
@@ -530,13 +536,18 @@ export function estimateQuotaUsage(
   windowKind: QuotaWindowKind,
   hasRecords: boolean,
   calibrationFactor = 1,
+  poolCalibration: PoolCalibration = {},
 ): QuotaEstimateResult {
-  const safeCal =
-    windowKind === '5h' && Number.isFinite(calibrationFactor) && calibrationFactor >= 0.5 && calibrationFactor <= 2.0
-      ? calibrationFactor
-      : 1;
+  const globalCal = isCalibrationFactor(calibrationFactor) ? calibrationFactor : 1;
+  let geminiCal: number | undefined;
+  let thirdPartyCal: number | undefined;
+  for (const [pool, factors] of Object.entries(poolCalibration)) {
+    const factor = windowKind === '5h' ? factors.factor5h : factors.factorWeekly;
+    if (factor === 1 || !isCalibrationFactor(factor)) continue;
+    if (pool.startsWith('pool:gemini:')) geminiCal ??= factor;
+    else if (/claude|gpt|third/.test(pool)) thirdPartyCal ??= factor;
+  }
   const windowLabel = windowKind === '5h' ? '5小时窗口' : '周参考窗口';
-  const calNote = Math.abs(safeCal - 1) >= 0.02 ? ` / 实测校准 ×${safeCal.toFixed(2)}` : '';
   const planEntries = catalogEntries.filter((e) => e.planKey === planKey);
   const entryMap = new Map<string, ModelDialBenchmarkEntry>(planEntries.map((e) => [e.modelKey, e]));
 
@@ -585,6 +596,7 @@ export function estimateQuotaUsage(
   let hasAnyDirectApi = false;
   let isIndirect = false;
   const unbenchmarked: string[] = [];
+  const appliedFactors = new Set<number>();
 
   for (const m of models) {
     if (m.totalTokens <= 0) continue;
@@ -592,6 +604,7 @@ export function estimateQuotaUsage(
     const directEntry = entryMap.get(key);
     const direct = directEntry ? entryForWindow(directEntry, windowKind) : { tokens: null, apiUsd: null };
     const isGooglePool = key.startsWith('gemini-');
+    const safeCal = (isGooglePool ? geminiCal : thirdPartyCal) ?? globalCal;
     const isHeavy3x = key.startsWith('gemini-4-carbon') || key.startsWith('gemini-4-argon');
     const isHydrogen = key.startsWith('gemini-4-hydrogen');
 
@@ -661,7 +674,9 @@ export function estimateQuotaUsage(
       totalMax += pTok;
     } else {
       unbenchmarked.push(m.model);
+      continue;
     }
+    appliedFactors.add(safeCal);
   }
 
   if (!hasAnyDirectToken && !hasAnyDirectApi && !isIndirect) {
@@ -683,6 +698,10 @@ export function estimateQuotaUsage(
   const minPercent = roundPct(totalMin);
   const maxPercent = roundPct(totalMax);
   const isIncomplete = unbenchmarked.length > 0;
+  const [factor = 1] = appliedFactors;
+  const calNote = appliedFactors.size > 1
+    ? ' / 分池实测校准'
+    : Math.abs(factor - 1) >= 0.02 ? ` / 实测校准 ×${factor.toFixed(2)}` : '';
 
   return {
     status: isIncomplete ? 'partial' : 'ok',

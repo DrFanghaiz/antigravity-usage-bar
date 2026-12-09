@@ -98,7 +98,7 @@
 <details>
 <summary><strong>方式 B：手动下载离线 ZIP 安装（推荐人工操作，无需 Node 构建）</strong></summary>
 
-1. 前往 [GitHub Releases](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) 下载最新版 **`antigravity-usage-bar-v2.2.2.zip`**。
+1. 前往 [GitHub Releases](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) 下载最新版 **`antigravity-usage-bar-v2.3.0.zip`**。
 2. 将压缩包完整解压至以下目录（若目录已存在可直接覆盖）：
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\

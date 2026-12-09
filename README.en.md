@@ -98,7 +98,7 @@ Please install Antigravity Usage Bar from https://github.com/DrFanghaiz/antigrav
 <details>
 <summary><strong>Option B: Manual Offline ZIP Install (No Build Tools Required)</strong></summary>
 
-1. Download **`antigravity-usage-bar-v2.2.2.zip`** from the [latest GitHub Release](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest).
+1. Download **`antigravity-usage-bar-v2.3.0.zip`** from the [latest GitHub Release](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest).
 2. Extract the archive contents directly into:
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\

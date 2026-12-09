@@ -27,6 +27,10 @@ const SIDEBAR_NAV_ID = 'antibar-sidebar-nav';
 const PAGE_HOST_ID = 'antibar-page-host';
 const TURN_CLASS = 'ab-turn-est';
 const TURN_FOOTER_CLASS = 'ab-turn-est-footer';
+const RESPONSE_SELECTOR = '[data-testid="agent-response"]';
+const HOST_SELECTOR = `${RESPONSE_SELECTOR},[data-testid="user-message"],[data-testid="cascade-system-message-toolbar"],nav[aria-label="Breadcrumb"],[class*="bg-sidebar"]`;
+const INJECTED_SELECTOR = '[data-antibar-root]';
+const STREAM_REFRESH_MS = 3500;
 
 function esc(value: unknown): string {
   return String(value ?? '')
@@ -119,14 +123,15 @@ const CSS_TEXT = `
   display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;
   border-radius:6px;
   border:1px solid var(--border,rgba(10,10,12,.08));
-  background:var(--muted,rgba(10,10,12,.038));
+  --ab-conv-bg:var(--muted,rgba(10,10,12,.038));
+  background:var(--ab-conv-bg);
   color:var(--muted-foreground,#71717A);
   font-size:11.5px;font-weight:500;line-height:1;
   font-variant-numeric:tabular-nums;cursor:pointer;white-space:nowrap;
   transition:background 140ms ease,color 140ms ease,border-color 140ms ease;
 }
 .ab-conv-pill:hover,.ab-conv-pill[aria-expanded="true"]{
-  background:var(--secondary,rgba(10,10,12,.06));
+  --ab-conv-bg:var(--secondary,rgba(10,10,12,.06));
   color:var(--foreground,#0A0A0C);
   border-color:color-mix(in srgb,var(--foreground,#0A0A0C) 14%,transparent);
 }
@@ -134,15 +139,7 @@ const CSS_TEXT = `
   width:5px;height:5px;border-radius:50%;
   background:var(--primary,#2F75C3);flex:none;opacity:.85;
 }
-.ab-conv-pill.is-low{
-  border-color:rgba(217,119,6,.36);
-  color:#B45309;
-}
 .ab-conv-pill.is-low .ab-conv-dot{background:#D97706}
-.ab-conv-pill.is-critical{
-  border-color:rgba(220,38,38,.44);
-  color:#B91C1C;
-}
 .ab-conv-pill.is-critical .ab-conv-dot{background:#DC2626}
 .ab-side-badges{
   margin-left:auto;display:inline-flex;align-items:center;gap:4px;
@@ -177,14 +174,29 @@ const CSS_TEXT = `
   width:6px;height:6px;border-radius:50%;
   background:#16A34A;flex:none;
 }
-.ab-side-quota.is-low{
-  color:#B45309;background:rgba(217,119,6,.12);
-}
 .ab-side-quota.is-low .ab-side-dot{background:#D97706}
-.ab-side-quota.is-critical{
-  color:#B91C1C;background:rgba(220,38,38,.12);
-}
 .ab-side-quota.is-critical .ab-side-dot{background:#DC2626}
+:is(.ab-conv-pill,.ab-side-quota){color-scheme:light}
+@media (prefers-color-scheme:dark){
+  :is(.ab-conv-pill,.ab-side-quota):not(:is(.light,[data-theme="light"]) *){color-scheme:dark}
+}
+:is(.dark,[data-theme="dark"]) :is(.ab-conv-pill,.ab-side-quota){color-scheme:dark}
+:is(.ab-conv-pill,.ab-side-quota).is-low{
+  color:light-dark(#B45309,#FBBF24);
+  background-color:light-dark(var(--ab-low-bg,var(--ab-conv-bg)),rgba(251,191,36,.16));
+  border-color:light-dark(rgba(217,119,6,.36),rgba(251,191,36,.42));
+}
+:is(.ab-conv-pill,.ab-side-quota).is-critical{
+  color:light-dark(#B91C1C,#F87171);
+  background-color:light-dark(var(--ab-critical-bg,var(--ab-conv-bg)),rgba(248,113,113,.16));
+  border-color:light-dark(rgba(220,38,38,.44),rgba(248,113,113,.45));
+}
+.ab-side-quota{
+  --ab-low-bg:rgba(217,119,6,.12);
+  --ab-critical-bg:rgba(220,38,38,.12);
+}
+.ab-side-quota.is-low{box-shadow:inset 0 0 0 1px light-dark(transparent,rgba(251,191,36,.42))}
+.ab-side-quota.is-critical{box-shadow:inset 0 0 0 1px light-dark(transparent,rgba(248,113,113,.45))}
 #${CONV_POP_ID},#${TURN_POP_ID}{
   position:fixed;z-index:99999;width:276px;padding:12px 14px;
   border-radius:12px;
@@ -262,11 +274,36 @@ const CSS_TEXT = `
 }
 #${PAGE_HOST_ID}{
   position:fixed;z-index:45;display:none;flex-direction:column;
-  background:var(--background,#FFFFFF);
-  border-left:1px solid var(--border,rgba(10,10,12,.06));
+  background:transparent;
+  pointer-events:none;
 }
 #${PAGE_HOST_ID}[data-open="1"]{display:flex}
-#${PAGE_HOST_ID} iframe{width:100%;height:100%;border:0;display:block;flex:1 1 auto;background:transparent}
+.ab-page-titlebar{
+  display:none;flex:none;
+  height:var(--ab-titlebar-h,48px);
+  width:calc(100% - 148px);
+  background:var(--sidebar,var(--muted,var(--background,#F3F4F6)));
+  pointer-events:none;
+  user-select:none;
+}
+#${PAGE_HOST_ID}[data-has-titlebar="1"] .ab-page-titlebar{display:block}
+.ab-page-body{
+  flex:1 1 auto;min-height:0;display:flex;
+  padding:8px 8px 8px 4px;
+  background:var(--sidebar,var(--muted,var(--background,#F3F4F6)));
+  pointer-events:auto;
+}
+#${PAGE_HOST_ID}[data-has-titlebar="1"] .ab-page-body{
+  padding-top:0;
+}
+.ab-page-frame-wrap{
+  flex:1 1 auto;min-height:0;display:flex;overflow:hidden;
+  border-radius:12px;
+  border:1px solid var(--border,rgba(10,10,12,.08));
+  background:var(--background,#F8F9FB);
+  box-shadow:0 1px 2px rgba(10,10,12,.03);
+}
+#${PAGE_HOST_ID} iframe{width:100%;height:100%;border:0;border-radius:inherit;display:block;flex:1 1 auto;background:transparent}
 `;
 
 export function bootInjectedUi(bundleVersion: string, bundleHash: string): void {
@@ -363,9 +400,12 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     const sr = sidePane?.getBoundingClientRect();
     const sidebarRight = sr && sr.width > 80 && sr.right < window.innerWidth - 150 ? Math.round(sr.right) : 256;
 
-    // Locate the right-hand main workspace container next to the sidebar so we never cover the top title bar or sidebar
+    // Locate the right-hand main workspace container next to the sidebar so we never cover the sidebar
     let paneRect: DOMRect | null = null;
+    const prevVis = pageHostEl.style.visibility;
+    pageHostEl.style.visibility = 'hidden';
     const elAtCenter = document.elementFromPoint(sidebarRight + 80, Math.min(window.innerHeight - 40, 140)) as HTMLElement | null;
+    pageHostEl.style.visibility = prevVis;
     let cur: HTMLElement | null = elAtCenter;
     while (cur && cur !== document.body) {
       const r = cur.getBoundingClientRect();
@@ -375,22 +415,33 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       cur = cur.parentElement;
     }
 
+    let resolvedTop = 0;
     if (paneRect) {
+      resolvedTop = Math.round(paneRect.top);
       pageHostEl.style.left = `${Math.round(paneRect.left)}px`;
-      pageHostEl.style.top = `${Math.round(paneRect.top)}px`;
+      pageHostEl.style.top = `${resolvedTop}px`;
       pageHostEl.style.width = `${Math.round(paneRect.width)}px`;
       pageHostEl.style.height = `${Math.round(paneRect.height)}px`;
       pageHostEl.style.right = 'auto';
       pageHostEl.style.bottom = 'auto';
     } else {
-      const topOffset = sr && sr.top > 0 && sr.top < 60 ? Math.round(sr.top) : 30;
+      resolvedTop = sr && sr.top > 0 && sr.top < 60 ? Math.round(sr.top) : 0;
       pageHostEl.style.left = `${sidebarRight}px`;
-      pageHostEl.style.top = `${topOffset}px`;
+      pageHostEl.style.top = `${resolvedTop}px`;
       pageHostEl.style.right = '0px';
       pageHostEl.style.bottom = '0px';
       pageHostEl.style.width = 'auto';
       pageHostEl.style.height = 'auto';
     }
+    // When host starts inside the frameless Windows titleBarOverlay zone (~48px), reserve exact top drag clearance
+    const wco = (navigator as Navigator & {
+      windowControlsOverlay?: { visible?: boolean; getTitlebarAreaRect?: () => DOMRect };
+    }).windowControlsOverlay;
+    const wcoHeight = wco?.visible ? Math.ceil(wco.getTitlebarAreaRect?.().height ?? 0) : 0;
+    const targetTitlebarH = Math.max(48, wcoHeight);
+    const neededTitlebarH = Math.max(0, targetTitlebarH - resolvedTop);
+    pageHostEl.style.setProperty('--ab-titlebar-h', `${neededTitlebarH}px`);
+    pageHostEl.setAttribute('data-has-titlebar', neededTitlebarH > 0 ? '1' : '0');
     pageHostEl.setAttribute('data-open', '1');
   }
 
@@ -425,7 +476,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
             // Keep base URL if URL parsing fails
           }
         }
-        pageHostEl.innerHTML = `<iframe title="Usage Bar" data-ab-base-url="${esc(state.webUiUrl)}" src="${esc(frameUrl)}"></iframe>`;
+        pageHostEl.innerHTML = `<div class="ab-page-titlebar" aria-hidden="true"></div><div class="ab-page-body"><div class="ab-page-frame-wrap"><iframe title="Usage Bar" data-ab-base-url="${esc(state.webUiUrl)}" src="${esc(frameUrl)}"></iframe></div></div>`;
       } else if (targetTab) {
         existingFrame.contentWindow?.postMessage({ type: 'antibar:set-tab', tab: targetTab }, '*');
       }
@@ -620,7 +671,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     turnStartStepIndices?: number[],
   ): Array<{ resp: HTMLElement; turnIndex: number }> {
     const userMsgs = [...document.querySelectorAll<HTMLElement>('[data-testid="user-message"]')];
-    const responses = [...document.querySelectorAll<HTMLElement>('[data-testid="agent-response"]')];
+    const responses = [...document.querySelectorAll<HTMLElement>(RESPONSE_SELECTOR)];
     const starts = turnStartStepIndices && turnStartStepIndices.length > 0 ? turnStartStepIndices : undefined;
 
     const findUiMatch = (resp: HTMLElement): number => {
@@ -708,47 +759,96 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     }
   }
 
-  async function refreshConversationAndTurns(): Promise<void> {
-    void refreshSidebarStatus();
+  let refreshInFlight = false;
+  let queuedRefresh: 'normal' | 'force' | undefined;
+  let lastRefreshAt = -Infinity;
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let runningResponses = new Set<HTMLElement>();
+  let supportsConversationBundle = true;
+
+  async function refreshConversationAndTurns(force = false): Promise<void> {
+    if (disposed) return;
     const cid = activeConversationId();
-    if (!cid) {
-      state.convId = '';
-      state.convSummary = null;
-      state.convOpen = false;
-      state.turnPopIdx = null;
-      state.turnMap.clear();
-      renderConvBadge();
-      renderTurnPopover();
-      return;
-    }
     if (cid !== state.convId) {
       state.convId = cid;
       state.convSummary = null;
       state.convOpen = false;
       state.turnPopIdx = null;
       state.turnMap.clear();
-      renderTurnPopover();
+      runningResponses.clear();
+      lastRefreshAt = -Infinity;
+      withSelfMutation(() => {
+        renderConvBadge();
+        renderTurns();
+        renderTurnPopover();
+      });
+      force = true;
     }
-    try {
-      const conv = await rpc<ConversationUsageSummary>('conversation', { conversationId: cid });
-      if (disposed || activeConversationId() !== cid) return;
-      state.convSummary = conv;
 
-      const mapped = mapResponsesToTurnIndices(conv.totalTurns, conv.turnStartStepIndices);
-      const indices = Array.from(new Set(mapped.map((m) => m.turnIndex).filter((n) => n >= 0)));
-      const turns = indices.length
-        ? await rpc<TurnUsageSummary[]>('turns', { conversationId: cid, turnIndices: indices })
-        : [];
-      if (disposed || activeConversationId() !== cid) return;
-      for (const t of turns) {
-        state.turnMap.set(t.turnIndex, t);
+    clearTimeout(refreshTimer);
+    if (!cid) {
+      queuedRefresh = undefined;
+      return;
+    }
+
+    const nextRunning = new Set([...document.querySelectorAll<HTMLElement>(RESPONSE_SELECTOR)].filter(isTurnRunning));
+    force ||= [...runningResponses].some((resp) => !nextRunning.has(resp));
+    runningResponses = nextRunning;
+
+    if (refreshInFlight) {
+      if (force) queuedRefresh = 'force';
+      else if (!queuedRefresh && runningResponses.size === 0) queuedRefresh = 'normal';
+      return;
+    }
+
+    const delay = lastRefreshAt + STREAM_REFRESH_MS - performance.now();
+    if (!force && runningResponses.size > 0 && delay > 0) {
+      refreshTimer = setTimeout(() => void refreshConversationAndTurns(), delay);
+      return;
+    }
+
+    refreshInFlight = true;
+    lastRefreshAt = performance.now();
+    try {
+      let bundle: { conversation: ConversationUsageSummary; turns: TurnUsageSummary[] } | undefined;
+      if (supportsConversationBundle) {
+        try {
+          bundle = await rpc('conversationBundle', { conversationId: cid, includeAllTurns: true });
+        } catch (err) {
+          if (!(err instanceof Error) || !/^Unknown method\b/i.test(err.message)) throw err;
+          supportsConversationBundle = false;
+        }
       }
+      if (!supportsConversationBundle) {
+        if (disposed || activeConversationId() !== cid) return;
+        const conversation = await rpc<ConversationUsageSummary>('conversation', { conversationId: cid });
+        if (disposed || activeConversationId() !== cid) return;
+        const mapped = mapResponsesToTurnIndices(conversation.totalTurns, conversation.turnStartStepIndices);
+        const turnIndices = [...new Set(mapped.map((m) => m.turnIndex).filter((n) => n >= 0))];
+        const turns = turnIndices.length
+          ? await rpc<TurnUsageSummary[]>('turns', { conversationId: cid, turnIndices })
+          : [];
+        bundle = { conversation, turns };
+      }
+      if (!bundle || disposed || activeConversationId() !== cid || state.convId !== cid) return;
+      state.convSummary = bundle.conversation;
+      if (supportsConversationBundle) state.turnMap.clear();
+      for (const turn of bundle.turns) state.turnMap.set(turn.turnIndex, turn);
       withSelfMutation(() => {
         renderConvBadge();
         renderTurns();
       });
     } catch {
       // Ignore transient RPC error during navigation
+    } finally {
+      refreshInFlight = false;
+      if (!disposed && queuedRefresh) {
+        const forceNext = queuedRefresh === 'force';
+        queuedRefresh = undefined;
+        void refreshConversationAndTurns(forceNext);
+      } else if (!disposed && document.visibilityState === 'visible' && activeConversationId() && runningResponses.size > 0) {
+        refreshTimer = setTimeout(() => void refreshConversationAndTurns(), Math.max(0, lastRefreshAt + STREAM_REFRESH_MS - performance.now()));
+      }
     }
   }
 
@@ -781,7 +881,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         if (state.convOpen) {
           state.turnPopIdx = null;
           renderTurnPopover();
-          void refreshConversationAndTurns();
+          void refreshConversationAndTurns(true);
         }
         renderConvBadge();
       });
@@ -1054,11 +1154,8 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         const existingToolbarLabels = [...toolbarRow.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)];
         label = ensureTurnBtn(existingToolbarLabels[0]);
         for (let i = 1; i < existingToolbarLabels.length; i++) existingToolbarLabels[i].remove();
-        label.className = `${TURN_CLASS} ${TURN_CLASS}-toolbar ab-turn-btn`;
-        label.setAttribute('data-antibar-root', 'turn-est');
-        label.style.marginLeft = '';
-        label.style.fontFamily = '';
-        label.style.fontSize = '';
+        const className = `${TURN_CLASS} ${TURN_CLASS}-toolbar ab-turn-btn`;
+        if (label.className !== className) label.className = className;
         if (label.parentElement !== toolbarRow || toolbarRow.lastElementChild !== label) {
           toolbarRow.append(label);
         }
@@ -1079,10 +1176,12 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         const existingFooterLabels = [...footer.querySelectorAll<HTMLElement>(`.${TURN_CLASS}`)];
         label = ensureTurnBtn(existingFooterLabels[0]);
         for (let i = 1; i < existingFooterLabels.length; i++) existingFooterLabels[i].remove();
-        label.className = `${TURN_CLASS} ab-turn-btn`;
-        label.setAttribute('data-antibar-root', 'turn-est');
-        label.style.marginLeft = '0';
-        label.style.marginRight = '0';
+        const className = `${TURN_CLASS} ab-turn-btn`;
+        if (label.className !== className) label.className = className;
+        if (!label.dataset.abBound) {
+          label.style.marginLeft = '0';
+          label.style.marginRight = '0';
+        }
         if (label.parentElement !== footer) {
           footer.append(label);
         }
@@ -1090,6 +1189,9 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
 
       if (!label.dataset.abBound) {
         label.dataset.abBound = '1';
+        label.setAttribute('data-antibar-root', 'turn-est');
+        label.setAttribute('aria-haspopup', 'dialog');
+        label.setAttribute('aria-controls', TURN_POP_ID);
         label.addEventListener('click', (e) => {
           e.stopPropagation();
           const idx = Number(label.getAttribute('data-ab-turn'));
@@ -1098,14 +1200,14 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
           renderConvBadge();
           state.turnPopIdx = state.turnPopIdx === idx ? null : idx;
           renderTurnPopover();
+          if (state.turnPopIdx !== null) void refreshConversationAndTurns(true);
         });
       }
-      label.setAttribute('data-ab-turn', String(turnIndex));
-      label.setAttribute('aria-haspopup', 'dialog');
-      label.setAttribute('aria-controls', TURN_POP_ID);
-      label.setAttribute('aria-expanded', String(state.turnPopIdx === turnIndex));
-      label.textContent = text;
-      label.title = title;
+      const expanded = String(state.turnPopIdx === turnIndex);
+      if (label.dataset.abTurn !== String(turnIndex)) label.dataset.abTurn = String(turnIndex);
+      if (label.getAttribute('aria-expanded') !== expanded) label.setAttribute('aria-expanded', expanded);
+      if (label.textContent !== text) label.textContent = text;
+      if (label.title !== title) label.title = title;
     }
 
     // Sweep stale labels on any response toolbars no longer paired with an active turn
@@ -1135,7 +1237,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     renderConvBadge();
     renderTurns();
     renderTurnPopover();
-    void rpc('setPreferences', { inlineDisplayMode: nextMode }).then(() => refreshConversationAndTurns());
+    void rpc('setPreferences', { inlineDisplayMode: nextMode }).then(() => refreshConversationAndTurns(true));
   };
 
   const onDocClick = (e: MouseEvent) => {
@@ -1189,7 +1291,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
 
   const onVisibility = () => {
     if (document.visibilityState === 'visible') {
-      renderSidebarNav();
+      void refreshSidebarStatus();
       void refreshConversationAndTurns();
     }
   };
@@ -1201,47 +1303,72 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
   window.addEventListener('resize', onResize);
   document.addEventListener('visibilitychange', onVisibility);
 
-  let scanTimer: ReturnType<typeof setTimeout> | null = null;
+  let scanTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleScan = () => {
-    if (disposed) return;
-    if (scanTimer) clearTimeout(scanTimer);
+    if (disposed || scanTimer !== undefined) return;
     scanTimer = setTimeout(() => {
-      if (location.pathname !== state.lastPath) {
+      scanTimer = undefined;
+      const routeChanged = location.pathname !== state.lastPath;
+      if (routeChanged) {
         state.lastPath = location.pathname;
         if (state.pageOpen) void toggleUsagePage(false);
       }
-      renderSidebarNav();
-      renderConvBadge();
-      if (state.pageOpen) layoutPageHost();
-      void refreshConversationAndTurns();
+      void refreshConversationAndTurns(routeChanged);
+      withSelfMutation(() => {
+        for (const root of [pageHostEl, convPopEl, turnPopEl]) {
+          if (root && !root.isConnected) document.body.append(root);
+        }
+        renderSidebarNav();
+        renderConvBadge();
+        renderTurns();
+        if (state.pageOpen) layoutPageHost();
+      });
     }, 350);
   };
 
   const observer = new MutationObserver((records) => {
+    if (location.pathname !== state.lastPath) {
+      scheduleScan();
+      return;
+    }
     if (selfMutating) return;
     for (const r of records) {
-      const el = r.target as HTMLElement | null;
-      if (el?.closest?.('[data-antibar-root]')) continue;
-      const onlySelfNodes =
-        [...r.addedNodes, ...r.removedNodes].length > 0 &&
-        [...r.addedNodes, ...r.removedNodes].every(
-          (n) => n instanceof HTMLElement && Boolean(n.closest('[data-antibar-root]') || n.hasAttribute('data-antibar-root')),
-        );
-      if (onlySelfNodes) continue;
-      scheduleScan();
-      break;
+      if (!(r.target instanceof Element)) continue;
+      const detachedRoot = [...r.removedNodes].some((node) => node instanceof Element && !node.isConnected &&
+        (node.matches(INJECTED_SELECTOR) || node.querySelector(INJECTED_SELECTOR)));
+      if (detachedRoot) {
+        scheduleScan();
+        break;
+      }
+      if (r.target.closest(INJECTED_SELECTOR)) continue;
+      const host = r.target.closest(HOST_SELECTOR);
+      const response = r.target.closest<HTMLElement>(RESPONSE_SELECTOR);
+      const changedRunning = response && runningResponses.has(response) !== isTurnRunning(response);
+      const changedHost = [...r.addedNodes, ...r.removedNodes].some((node) => {
+        if (!(node instanceof Element) || node.matches(INJECTED_SELECTOR)) return false;
+        return node.matches(HOST_SELECTOR) || node.querySelector(HOST_SELECTOR) ||
+          (response ? node.matches('[data-step-index]') || node.querySelector('[data-step-index]') : host !== null);
+      });
+      if (changedRunning || changedHost) {
+        scheduleScan();
+        break;
+      }
     }
   });
   observer.observe(document.body, { childList: true, subtree: true });
+  window.addEventListener('popstate', scheduleScan);
 
-  const bgTimer = setInterval(() => {
-    if (document.visibilityState === 'visible') {
-      void refreshConversationAndTurns();
-    }
+  const sidebarTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') void refreshSidebarStatus();
+  }, 45_000);
+
+  const conversationTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') void refreshConversationAndTurns();
   }, 45_000);
 
   window.__antibarRefresh = () => {
-    void refreshConversationAndTurns();
+    void refreshSidebarStatus();
+    void refreshConversationAndTurns(true);
     if (state.pageOpen) {
       void toggleUsagePage(true);
     }
@@ -1277,8 +1404,11 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
   window.__antibarCleanup = () => {
     disposed = true;
     observer.disconnect();
-    clearInterval(bgTimer);
-    if (scanTimer) clearTimeout(scanTimer);
+    clearInterval(sidebarTimer);
+    clearInterval(conversationTimer);
+    clearTimeout(scanTimer);
+    clearTimeout(refreshTimer);
+    window.removeEventListener('popstate', scheduleScan);
     convPopEl?.removeEventListener('click', onPopModeClick);
     turnPopEl?.removeEventListener('click', onPopModeClick);
     document.removeEventListener('click', onDocClick);
@@ -1299,5 +1429,6 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
 
   renderSidebarNav();
   renderConvBadge();
+  void refreshSidebarStatus();
   void refreshConversationAndTurns();
 }

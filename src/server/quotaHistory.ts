@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   CycleSegment,
@@ -39,6 +39,7 @@ export class QuotaHistoryStore {
   private activeAccountHash = '';
   private lastSuccessByAccount = new Map<string, QuotaSnapshot>();
   private lastRecordedSampleByKey = new Map<string, QuotaSample>();
+  private readonly sampleFiles = new Map<string, { stamp: string; samples: QuotaSample[]; corruptLines: number }>();
   private writeError: string | null = null;
 
   constructor(dataDir: string, sessionSeq = Date.now()) {
@@ -159,6 +160,7 @@ export class QuotaHistoryStore {
     try {
       mkdirSync(dir, { recursive: true });
       appendFileSync(file, lines.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
+      this.sampleFiles.delete(file);
       this.writeError = null;
     } catch (err) {
       this.writeError = err instanceof Error ? err.message : String(err);
@@ -181,53 +183,69 @@ export class QuotaHistoryStore {
     const samples: QuotaSample[] = [];
     let corruptLines = 0;
     for (const name of files.sort()) {
-      let content = '';
+      const file = join(dir, name);
       try {
-        content = readFileSync(join(dir, name), 'utf8');
-      } catch {
-        corruptLines++;
-        continue;
-      }
-      for (const rawLine of content.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        try {
-          const parsed = JSON.parse(line) as Partial<QuotaSample>;
-          if (
-            typeof parsed.tsMs === 'number' &&
-            Number.isFinite(parsed.tsMs) &&
-            typeof parsed.groupKey === 'string' &&
-            typeof parsed.groupLabel === 'string' &&
-            typeof parsed.remainingPercent === 'number' &&
-            Number.isFinite(parsed.remainingPercent)
-          ) {
-            if (parsed.tsMs > startMs && parsed.tsMs <= endMs) {
-              samples.push({
-                tsMs: parsed.tsMs,
-                groupKey: parsed.groupKey,
-                groupLabel: parsed.groupLabel,
-                remainingPercent: parsed.remainingPercent,
-                resetTimeMs:
-                  typeof parsed.resetTimeMs === 'number' && Number.isFinite(parsed.resetTimeMs)
-                    ? parsed.resetTimeMs
-                    : null,
-                sessionSeq:
-                  typeof parsed.sessionSeq === 'number' && Number.isFinite(parsed.sessionSeq)
-                    ? parsed.sessionSeq
-                    : 0,
-              });
-            }
-          } else {
-            corruptLines++;
-          }
-        } catch {
-          corruptLines++;
+        const day = this.readSampleFile(file);
+        corruptLines += day.corruptLines;
+        for (const sample of day.samples) {
+          if (sample.tsMs > startMs && sample.tsMs <= endMs) samples.push({ ...sample });
         }
+      } catch {
+        this.sampleFiles.delete(file);
+        corruptLines++;
       }
     }
 
     samples.sort((a, b) => a.tsMs - b.tsMs);
     return { samples, corruptLines };
+  }
+
+  private readSampleFile(file: string): { samples: QuotaSample[]; corruptLines: number } {
+    const { mtimeMs, size } = statSync(file);
+    const stamp = `${mtimeMs}:${size}`;
+    const cached = this.sampleFiles.get(file);
+    if (cached?.stamp === stamp) return cached;
+
+    const content = readFileSync(file, 'utf8');
+    const samples: QuotaSample[] = [];
+    let corruptLines = 0;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line) as Partial<QuotaSample>;
+        if (
+          typeof parsed.tsMs === 'number' &&
+          Number.isFinite(parsed.tsMs) &&
+          typeof parsed.groupKey === 'string' &&
+          typeof parsed.groupLabel === 'string' &&
+          typeof parsed.remainingPercent === 'number' &&
+          Number.isFinite(parsed.remainingPercent)
+        ) {
+          samples.push({
+            tsMs: parsed.tsMs,
+            groupKey: parsed.groupKey,
+            groupLabel: parsed.groupLabel,
+            remainingPercent: parsed.remainingPercent,
+            resetTimeMs:
+              typeof parsed.resetTimeMs === 'number' && Number.isFinite(parsed.resetTimeMs)
+                ? parsed.resetTimeMs
+                : null,
+            sessionSeq:
+              typeof parsed.sessionSeq === 'number' && Number.isFinite(parsed.sessionSeq)
+                ? parsed.sessionSeq
+                : 0,
+          });
+        } else {
+          corruptLines++;
+        }
+      } catch {
+        corruptLines++;
+      }
+    }
+    const day = { stamp, samples, corruptLines };
+    this.sampleFiles.set(file, day);
+    return day;
   }
 
   computeRangeDeltas(

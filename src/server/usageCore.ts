@@ -20,7 +20,7 @@ import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
 import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.2.2';
+export const PLUGIN_VERSION = '2.3.0';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
 
 export class UsageCore {
@@ -290,6 +290,7 @@ export class UsageCore {
       cal.factor5h,
       false,
       cal.factorWeekly,
+      cal.byPool,
     );
 
     return {
@@ -369,31 +370,46 @@ export class UsageCore {
   }
 
   getConversationSummary(conversationId: string): ConversationUsageSummary {
-    const modelDial = this.modelDial.snapshot();
-    const { accountHash, preferences, effectivePlanKey, effectiveWindow, effectiveInlineMode } =
-      this.resolveEffectivePlanAndWindow();
-    const cal = this.calibration.computeForAccount(
-      accountHash,
-      effectivePlanKey,
-      this.history,
-      this.localUsage,
-      modelDial.entries,
-      Date.now(),
-      preferences.calibrationResetAtMs ?? 0,
-    );
-    return this.localUsage.summarizeConversation(
+    return this.getConversationBundle(conversationId).conversation;
+  }
+
+  getConversationBundle(
+    conversationId: string,
+    turnIndices?: number[],
+    includeAllTurns = false,
+  ): { conversation: ConversationUsageSummary; turns: TurnUsageSummary[] } {
+    const { entries, effectivePlanKey, effectiveWindow, effectiveInlineMode, cal } = this.getInlineUsageContext();
+    return this.localUsage.summarizeConversationBundle(
       conversationId,
-      modelDial.entries,
+      turnIndices,
+      entries,
       effectivePlanKey,
       effectiveWindow,
       effectiveInlineMode,
       cal.factor5h,
       cal.factorWeekly,
+      includeAllTurns,
+      cal.byPool,
     );
   }
 
   getTurnSummaries(conversationId: string, turnIndices: number[]): TurnUsageSummary[] {
-    const modelDial = this.modelDial.snapshot();
+    const { entries, effectivePlanKey, effectiveWindow, effectiveInlineMode, cal } = this.getInlineUsageContext();
+    return this.localUsage.summarizeTurns(
+      conversationId,
+      turnIndices,
+      entries,
+      effectivePlanKey,
+      effectiveWindow,
+      effectiveInlineMode,
+      cal.factor5h,
+      cal.factorWeekly,
+      cal.byPool,
+    );
+  }
+
+  private getInlineUsageContext() {
+    const { entries } = this.modelDial.snapshot();
     const { accountHash, preferences, effectivePlanKey, effectiveWindow, effectiveInlineMode } =
       this.resolveEffectivePlanAndWindow();
     const cal = this.calibration.computeForAccount(
@@ -401,19 +417,10 @@ export class UsageCore {
       effectivePlanKey,
       this.history,
       this.localUsage,
-      modelDial.entries,
+      entries,
       Date.now(),
       preferences.calibrationResetAtMs ?? 0,
     );
-    return this.localUsage.summarizeTurns(
-      conversationId,
-      turnIndices,
-      modelDial.entries,
-      effectivePlanKey,
-      effectiveWindow,
-      effectiveInlineMode,
-      cal.factor5h,
-      cal.factorWeekly,
-    );
+    return { entries, effectivePlanKey, effectiveWindow, effectiveInlineMode, cal };
   }
 }

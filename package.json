@@ -1,6 +1,6 @@
 {
   "name": "antigravity-usage-bar",
-  "version": "2.2.2",
+  "version": "2.3.0",
   "description": "Antigravity 2.0 plugin for model remaining quota, reset countdown, and local token usage analytics.",
   "type": "module",
   "private": true,

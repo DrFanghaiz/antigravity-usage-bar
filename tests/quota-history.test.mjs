@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -117,6 +117,38 @@ test('QuotaHistoryStore isolates accounts, preserves same-account stale snapshot
     );
     assert.equal(content.includes('alice@example.com'), false);
     assert.match(content, /"remainingPercent":75/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('QuotaHistoryStore reuses parsed days and refreshes them on append and external changes', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-hist-cache-'));
+  try {
+    const store = new QuotaHistoryStore(dir, 1);
+    const day = Date.UTC(2026, 11, 2, 8);
+    const email = 'cached@example.com';
+    const first = makeOkSnapshot(email, 75, day);
+    const { accountHash } = first.account;
+    store.reconcileFetch(first);
+    const parse = t.mock.method(JSON, 'parse');
+
+    const initial = store.loadSamples(accountHash, day - 1000, day + 120_000);
+    assert.deepEqual(initial.samples.map((sample) => sample.remainingPercent), [75]);
+    store.computeRangeDeltas(accountHash, first.groups, day - 1000, day + 120_000);
+    store.computeBurnEstimates(accountHash, first.groups, day + 120_000, 20);
+    store.buildTimeline(accountHash, first.groups, day - 1000, day + 120_000);
+    assert.equal(parse.mock.callCount(), 1);
+
+    store.reconcileFetch(makeOkSnapshot(email, 64, day + 60_000));
+    const refreshed = store.loadSamples(accountHash, day - 1000, day + 120_000);
+    assert.deepEqual(refreshed.samples.map((sample) => sample.remainingPercent), [75, 64]);
+    assert.equal(parse.mock.callCount(), 3);
+
+    appendFileSync(join(dir, 'quota-history', accountHash, '2026-12-02.jsonl'), 'broken\n');
+    assert.equal(store.loadSamples(accountHash, day, day + 120_000).corruptLines, 1);
+    assert.equal(parse.mock.callCount(), 6);
+    parse.mock.restore();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

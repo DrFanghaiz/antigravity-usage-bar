@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -283,7 +283,28 @@ test('estimateQuotaUsage computes direct dual-scale, indirect Google pool, and m
   assert.equal(tokenOnlyPlusDual.maxPercent, 20);
 });
 
-test('LocalUsageReader summarizes range, conversation, and per-turn estimates with child subagent DBs', () => {
+test('quota estimates apply the correct 5h and weekly factors to each pool', () => {
+  const catalog = [
+    { planKey: 'pro', modelKey: 'gemini-4-neon', fiveHourTokens: 1000, weeklyTokens: 2000 },
+    { planKey: 'pro', modelKey: 'claude-5-sonnet', fiveHourTokens: 1000, weeklyTokens: 2000 },
+  ];
+  const models = [
+    { model: 'Gemini 4 Neon (High)', totalTokens: 100, apiEquivalentUsd: null },
+    { model: 'Claude 5 Sonnet', totalTokens: 200, apiEquivalentUsd: null },
+  ];
+  const byPool = {
+    'pool:gemini:uncalibrated': { factor5h: 1, factorWeekly: 1 },
+    'pool:gemini:test': { factor5h: 1.5, factorWeekly: 1.4 },
+    'pool:third-party': { factor5h: 0.75, factorWeekly: 0.6 },
+  };
+  assert.equal(estimateQuotaUsage(models, catalog, 'pro', 'weekly', true, 1.2).minPercent, 18);
+  assert.equal(estimateQuotaUsage(models, catalog, 'pro', '5h', true, 1.2, byPool).minPercent, 30);
+  assert.equal(estimateQuotaUsage(models, catalog, 'pro', 'weekly', true, 1.2, byPool).minPercent, 13);
+  byPool['pool:third-party'].factorWeekly = 1;
+  assert.equal(estimateQuotaUsage(models, catalog, 'pro', 'weekly', true, 1.2, byPool).minPercent, 19);
+});
+
+test('LocalUsageReader summarizes range, conversation, and per-turn estimates with child subagent DBs', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'antibar-usage-'));
   try {
     const missingReader = new LocalUsageReader(join(root, 'missing'));
@@ -331,7 +352,8 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     db.close();
 
     // Child subagent DB linked by cascade_id = 'conv-1' during Turn 1
-    const subDb = new DatabaseSync(join(convDir, 'sub-1.db'));
+    const subPath = join(convDir, 'sub-1.db');
+    const subDb = new DatabaseSync(subPath);
     subDb.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
     subDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
     subDb.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
@@ -342,6 +364,8 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
       buildGenMetadata({ stepIdx: 0, modelName: 'Gemini 4 Neon (High)', input: 500_000, cache: 0, output: 50_000, requestId: 'req-sub-1' }),
     );
     subDb.close();
+    const oldMtime = new Date(t1 - 86_400_000);
+    utimesSync(subPath, oldMtime, oldMtime);
 
     const sumDb = new DatabaseSync(join(appDir, 'conversation_summaries.db'));
     sumDb.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT);');
@@ -367,6 +391,19 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     assert.equal(rangeRes.sparkline.reduce((s, p) => s + p.totalTokens, 0), 2_705_000);
     assert.ok(rangeRes.heatmapBuckets.length >= 218);
     assert.ok(rangeRes.heatmapBuckets.some((b) => b.totalTokens >= 2_705_000));
+    const read = t.mock.method(reader, 'readConversationDb');
+    const narrow = reader.summarizeRange('10m', t2 + 5000, t2 + 10_000);
+    assert.strictEqual(narrow.heatmapBuckets, rangeRes.heatmapBuckets);
+    assert.equal(narrow.totalRequests, 0);
+    assert.ok(read.mock.calls.every(({ arguments: [, file] }) => file.conversationId !== 'sub-1'));
+    read.mock.restore();
+
+    const poolCalibration = { 'pool:gemini:test': { factor5h: 1, factorWeekly: 1.5 } };
+    const calibrated = reader.summarizeRange(
+      'custom', t1 - 1000, t2 + 10_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', 'weekly', 1, false, 1, poolCalibration,
+    );
+    assert.ok(calibrated.estimateWeekly.minPercent > rangeRes.estimateWeekly.minPercent);
+    assert.deepEqual(calibrated.topConversations[0].estimateWeekly, calibrated.estimateWeekly);
 
     // Multi-day custom range populates per-day dual-window estimates
     const multiDayRes = reader.summarizeRange('custom', t1 - 24 * 3600_000, t2 + 10_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
@@ -405,6 +442,27 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
     assert.ok((turnsRes[1].cacheHitPercent ?? 0) > 30);
     assert.equal(turnsRes[1].models?.length, 2);
 
+    const scan = t.mock.method(reader, 'listConversationFiles');
+    const prepare = t.mock.method(DatabaseSync.prototype, 'prepare');
+    const bundle = reader.summarizeConversationBundle(
+      'conv-1', undefined, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both', 1, 1, true,
+    );
+    assert.deepEqual(bundle, { conversation: convRes, turns: turnsRes });
+    assert.equal(scan.mock.callCount(), 1);
+    assert.equal(prepare.mock.callCount(), 0);
+    assert.deepEqual(reader.summarizeConversationBundle('conv-1', [1]).turns.map((turn) => turn.turnIndex), [1]);
+    prepare.mock.restore();
+
+    const movedChild = new DatabaseSync(subPath);
+    movedChild.exec("UPDATE trajectory_meta SET cascade_id = 'conv-2'; DELETE FROM gen_metadata;");
+    movedChild.close();
+    const updated = reader.summarizeConversationBundle('conv-1', [1]);
+    assert.equal(updated.conversation.requestCount, 3);
+    assert.equal(updated.turns[0].subagentRequests, 0);
+    const updatedRange = reader.summarizeRange('today', t1 - 1000, t2 + 10_000);
+    assert.notStrictEqual(updatedRange.heatmapBuckets, rangeRes.heatmapBuckets);
+    assert.equal(updatedRange.heatmapBuckets.reduce((sum, bucket) => sum + bucket.totalTokens, 0), 2_155_000);
+
     // Empty window with readable DB => zero
     const zeroRes = reader.summarizeRange('custom', t2 + 20_000, t2 + 30_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
     assert.equal(zeroRes.status, 'zero');
@@ -414,7 +472,52 @@ test('LocalUsageReader summarizes range, conversation, and per-turn estimates wi
   }
 });
 
-test('CalibrationEngine calibrates multi-pool 5h and weekly segments and honors resetAtMs', () => {
+test('LocalUsageReader decodes appended WAL rows and rebuilds when an earlier row changes', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'antibar-wal-'));
+  const convDir = join(root, 'conversations');
+  mkdirSync(convDir);
+  const db = new DatabaseSync(join(convDir, 'active.db'));
+  try {
+    db.exec(`PRAGMA journal_mode=WAL;
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);`);
+    const insStep = db.prepare('INSERT INTO steps VALUES (?, ?, ?)');
+    const insGen = db.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+    const now = Date.now();
+    const generation = (stepIdx, input, requestId) => buildGenMetadata({
+      stepIdx, modelName: 'Gemini 4 Neon (High)', input, cache: 0, output: 0, requestId,
+    });
+    insStep.run(0, 14, buildStepMetadata(now - 1000, {
+      modelEnum: 1532, input: 100, output: 0, cache: 0, responseId: 'promoted',
+    }));
+    insStep.run(1, 15, buildStepMetadata(now - 900));
+    insGen.run(0, generation(1, 1000, 'first'));
+
+    const reader = new LocalUsageReader(root);
+    assert.equal(reader.summarizeConversation('active').totalTokens, 1100);
+    insStep.run(2, 14, buildStepMetadata(now - 800));
+    insGen.run(1, generation(2, 500, 'promoted'));
+
+    const prepare = t.mock.method(DatabaseSync.prototype, 'prepare');
+    const bundle = reader.summarizeConversationBundle('active', [0, 1]);
+    assert.equal(bundle.conversation.totalTokens, 1500);
+    assert.deepEqual(bundle.turns.map((turn) => turn.totalTokens), [1000, 500]);
+    const queries = prepare.mock.calls.map(({ arguments: [sql] }) => sql);
+    assert.ok(queries.includes('SELECT idx, step_type, metadata FROM steps WHERE idx > ? ORDER BY idx'));
+    assert.ok(queries.includes('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx'));
+    assert.ok(!queries.includes('SELECT idx, data FROM gen_metadata ORDER BY idx'));
+    prepare.mock.restore();
+
+    db.prepare('UPDATE gen_metadata SET data = ? WHERE idx = 0').run(generation(1, 2000, 'first'));
+    insGen.run(2, generation(2, 250, 'last'));
+    assert.equal(reader.summarizeConversation('active').totalTokens, 2750);
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CalibrationEngine calibrates multi-pool 5h and weekly segments and honors resetAtMs', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'antibar-cal-'));
   try {
     const appDir = join(root, 'antigravity');
@@ -516,6 +619,7 @@ test('CalibrationEngine calibrates multi-pool 5h and weekly segments and honors 
     ];
 
     const reader = new LocalUsageReader(appDir);
+    const scan = t.mock.method(reader, 'collectRecordsInRange');
     const cal = new CalibrationEngine();
     const res = cal.computeForAccount(hash, 'pro', history, reader, benchmarks, nowMs, 0);
 
@@ -528,6 +632,7 @@ test('CalibrationEngine calibrates multi-pool 5h and weekly segments and honors 
     assert.ok(res.byPool['pool:gemini:test']);
     assert.ok(res.byPool['pool:claude:test']);
     assert.ok(res.records.length === 3);
+    assert.equal(scan.mock.callCount(), 1);
 
     cal.invalidateAccount(hash);
     const resetRes = cal.computeForAccount(hash, 'pro', history, reader, benchmarks, nowMs, nowMs);
