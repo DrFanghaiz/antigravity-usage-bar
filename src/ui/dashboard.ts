@@ -1,6 +1,7 @@
 import { resolveLocale, t, type ResolvedLocale } from '../shared/i18n.js';
 import type {
   AntigravityPlanKey,
+  CustomModelRate,
   DailyUsageBucket,
   GroupRangeDelta,
   HeatmapBucket,
@@ -30,6 +31,7 @@ export interface DashboardTransport {
     inlineDisplayMode?: InlineDisplayMode;
     lowQuotaThreshold?: number;
     locale?: UiLocale;
+    customModelRates?: Record<string, CustomModelRate>;
     preset: RangePreset;
     startMs?: number;
     endMs?: number;
@@ -928,6 +930,12 @@ export function createDashboardController(transport: DashboardTransport) {
       ? (selectedDay.pricedRequestCount ?? 0)
       : localUsage.models.reduce((sum, m) => (m.pricingStatus === 'priced' ? sum + m.requestCount : sum), 0);
 
+    const wow = !selectedDay ? payload.weekComparison : undefined;
+    const wowLine =
+      wow && wow.deltaPercent !== null
+        ? `<span class="kpi-sub-line">${esc(t(loc, 'wowLabel'))} <span class="wow-badge ${wow.deltaPercent > 5 ? 'up' : wow.deltaPercent < -5 ? 'down' : 'flat'}">${wow.deltaPercent > 0 ? `+${wow.deltaPercent}%` : `${wow.deltaPercent}%`}</span> (${fmtTokens(wow.prevTokens, loc)})</span>`
+        : '';
+
     const spark = localUsage.sparkline ?? [];
     const kpiGridHtml = `
       <section class="kpi-grid" aria-label="${esc(t(loc, 'kpiLocalEst'))}">
@@ -957,6 +965,7 @@ export function createDashboardController(transport: DashboardTransport) {
           <div class="kpi-sub-stack">
             <span class="kpi-sub-line">${fmtTokens(activeInput, loc)} ${t(loc, 'nonCachedInput')} / ${fmtTokens(activeOutput, loc)} ${t(loc, 'outputShort')}</span>
             <span class="kpi-sub-line">${cacheRate ? `${t(loc, 'cacheHit')} <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache, loc)})` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
+            ${wowLine}
           </div>
           ${renderSparkline(spark, (p) => p.totalTokens, 'tok')}
         </article>
@@ -1252,6 +1261,46 @@ export function createDashboardController(transport: DashboardTransport) {
     } else {
       const curLowThresh = payload.preferences.lowQuotaThreshold ?? 20;
       const curLocale = payload.preferences.locale ?? 'auto';
+      const customRates = payload.preferences.customModelRates ?? {};
+      const rateModelNames = Array.from(new Set([...localUsage.unpricedModels, ...Object.keys(customRates)])).slice(0, 8);
+      const customRatesHtml =
+        rateModelNames.length > 0
+          ? `<div class="custom-rates-box">
+              <div class="custom-rates-head">
+                <strong>${esc(t(loc, 'customRatesTitle'))}</strong>
+                <span class="setting-desc">${esc(t(loc, 'customRatesDesc'))}</span>
+              </div>
+              ${rateModelNames
+                .map((mName, idx) => {
+                  const cur = customRates[mName];
+                  return `<div class="custom-rate-row" data-rate-idx="${idx}" data-rate-model="${esc(mName)}">
+                    <span class="custom-rate-name" title="${esc(mName)}">${esc(mName)}</span>
+                    <div class="custom-rate-inputs">
+                      <input type="number" step="0.01" min="0" class="field-input rate-inp" data-rate-field="in" placeholder="${esc(t(loc, 'rateInput'))}" value="${cur ? esc(cur.inputPerMillionUsd) : ''}" />
+                      <input type="number" step="0.01" min="0" class="field-input rate-inp" data-rate-field="cache" placeholder="${esc(t(loc, 'rateCache'))}" value="${cur ? esc(cur.cacheReadPerMillionUsd) : ''}" />
+                      <input type="number" step="0.01" min="0" class="field-input rate-inp" data-rate-field="out" placeholder="${esc(t(loc, 'rateOutput'))}" value="${cur ? esc(cur.outputPerMillionUsd) : ''}" />
+                      <button type="button" class="btn" data-action="save-custom-rate" data-rate-idx="${idx}" ${state.loading ? 'disabled' : ''}>${esc(t(loc, 'rateSave'))}</button>
+                      ${cur ? `<button type="button" class="btn btn-ghost" data-action="clear-custom-rate" data-rate-model="${esc(mName)}" ${state.loading ? 'disabled' : ''}>${esc(t(loc, 'rateClear'))}</button>` : ''}
+                    </div>
+                  </div>`;
+                })
+                .join('')}
+            </div>`
+          : '';
+
+      const diag = payload.cdpDiagnostics;
+      const cdpLabelText = diag
+        ? diag.status === 'connected'
+          ? t(loc, 'cdpConnected')
+          : diag.status === 'port_unreachable'
+            ? t(loc, 'cdpPortUnreachable')
+            : diag.status === 'no_target'
+              ? t(loc, 'cdpNoTarget')
+              : t(loc, 'cdpDisconnected')
+        : payload.cdpAttached
+          ? t(loc, 'cdpConnected')
+          : t(loc, 'cdpDisconnected');
+      const showCdpGuide = diag ? (diag.status === 'no_port' || diag.status === 'port_unreachable') : payload.cdpAttached === false;
       bodyHtml = `
         <div class="settings-grid">
           <section class="section-card" aria-label="${esc(t(loc, 'settingsPrefsTitle'))}">
@@ -1317,6 +1366,7 @@ export function createDashboardController(transport: DashboardTransport) {
                 </select>
               </div>
             </div>
+            ${customRatesHtml}
             <div class="privacy-note">${esc(t(loc, 'privacyNote'))}</div>
           </section>
 
@@ -1361,13 +1411,13 @@ export function createDashboardController(transport: DashboardTransport) {
                   payload.cdpAttached !== undefined
                     ? `<div class="status-kv-row">
                         <span class="status-kv-key">${esc(t(loc, 'cdpLabel'))}</span>
-                        <span class="status-kv-val"><i class="status-dot ${payload.cdpAttached ? 'ok' : 'warn'}"></i><span>${esc(payload.cdpAttached ? t(loc, 'cdpConnected') : t(loc, 'cdpDisconnected'))}</span></span>
+                        <span class="status-kv-val" title="${esc(diag?.targetUrl ?? diag?.detail ?? '')}"><i class="status-dot ${payload.cdpAttached ? 'ok' : 'warn'}"></i><span>${esc(cdpLabelText)}${diag?.port ? ` (:${diag.port})` : ''}</span></span>
                       </div>`
                     : ''
                 }
               </div>
               ${
-                payload.cdpAttached === false
+                showCdpGuide
                   ? `<div class="cdp-guide-box">
                       <span>${esc(t(loc, 'cdpGuideTip'))}</span>
                       <div class="cdp-code-row">
@@ -1574,6 +1624,26 @@ export function createDashboardController(transport: DashboardTransport) {
         void runRequest(() => transport.checkUpdate(rangeArgs()));
       } else if (action === 'apply-update') {
         void runRequest(() => transport.applyUpdate(rangeArgs()));
+      } else if (action === 'save-custom-rate') {
+        const idx = target.dataset.rateIdx;
+        const row = idx ? document.querySelector<HTMLElement>(`.custom-rate-row[data-rate-idx="${idx}"]`) : null;
+        const modelName = row?.dataset.rateModel || '';
+        if (!row || !modelName) return;
+        const inVal = Number(row.querySelector<HTMLInputElement>('[data-rate-field="in"]')?.value ?? '');
+        const cacheVal = Number(row.querySelector<HTMLInputElement>('[data-rate-field="cache"]')?.value ?? '0');
+        const outVal = Number(row.querySelector<HTMLInputElement>('[data-rate-field="out"]')?.value ?? '');
+        if (!Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(cacheVal) || cacheVal < 0 || !Number.isFinite(outVal) || outVal < 0) return;
+        const nextRates = {
+          ...(state.payload?.preferences.customModelRates ?? {}),
+          [modelName]: { inputPerMillionUsd: inVal, cacheReadPerMillionUsd: cacheVal, outputPerMillionUsd: outVal },
+        };
+        void runRequest(() => transport.setPreferences({ customModelRates: nextRates, ...rangeArgs() }));
+      } else if (action === 'clear-custom-rate') {
+        const modelName = target.dataset.rateModel || '';
+        if (!modelName) return;
+        const nextRates = { ...(state.payload?.preferences.customModelRates ?? {}) };
+        delete nextRates[modelName];
+        void runRequest(() => transport.setPreferences({ customModelRates: nextRates, ...rangeArgs() }));
       }
     });
 

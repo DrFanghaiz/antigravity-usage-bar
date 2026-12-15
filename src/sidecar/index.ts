@@ -102,6 +102,7 @@ async function startSidecar(): Promise<void> {
 
   const cdpHost = startCdpHost(core, findBinFile('native-inject.js'), getWebUiUrl);
   core.setCdpStatusProvider(() => cdpHost.isAttached());
+  core.setCdpDiagnosticsProvider(() => cdpHost.getDiagnostics());
   void core
     .checkUpdate(false)
     .then((u) => {
@@ -190,6 +191,10 @@ async function startSidecar(): Promise<void> {
         locale:
           body.locale === 'zh' || body.locale === 'en' || body.locale === 'auto'
             ? (body.locale as UiLocale)
+            : undefined,
+        customModelRates:
+          body.customModelRates && typeof body.customModelRates === 'object'
+            ? (body.customModelRates as Record<string, { inputPerMillionUsd: number; cacheReadPerMillionUsd: number; outputPerMillionUsd: number }>)
             : undefined,
       });
       cdpHost.notifyRefresh();

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -311,6 +311,27 @@ test('QuotaHistoryStore.computeBurnEstimates computes rate, ETA, and low-quota a
 
     const warnOff = store.computeBurnEstimates(hash, groups, nowMs, 0);
     assert.equal(warnOff['pool:gemini:test'].isLow, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('QuotaHistoryStore.pruneOldSamples deletes files older than retention window and keeps recent files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-prune-'));
+  try {
+    const store = new QuotaHistoryStore(dir, 1);
+    const acctDir = join(dir, 'quota-history', 'acct-123');
+    mkdirSync(acctDir, { recursive: true });
+    writeFileSync(join(acctDir, '2026-10-01.jsonl'), '{}\n', 'utf8');
+    writeFileSync(join(acctDir, '2026-11-25.jsonl'), '{}\n', 'utf8');
+    writeFileSync(join(acctDir, '2026-12-10.jsonl'), '{}\n', 'utf8');
+
+    const nowMs = Date.UTC(2026, 11, 15, 12, 0, 0);
+    const pruned = store.pruneOldSamples(30, nowMs);
+    assert.equal(pruned, 1);
+    assert.equal(existsSync(join(acctDir, '2026-10-01.jsonl')), false);
+    assert.equal(existsSync(join(acctDir, '2026-11-25.jsonl')), true);
+    assert.equal(existsSync(join(acctDir, '2026-12-10.jsonl')), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

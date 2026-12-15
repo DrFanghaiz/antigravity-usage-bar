@@ -1,10 +1,17 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AntigravityPlanKey, InlineDisplayMode, QuotaWindowKind, RangePreset, UiLocale } from '../shared/types.js';
+import type {
+  AntigravityPlanKey,
+  CdpDiagnostics,
+  InlineDisplayMode,
+  QuotaWindowKind,
+  RangePreset,
+  UiLocale,
+} from '../shared/types.js';
 import type { UsageCore } from '../server/usageCore.js';
 
-interface CdpTarget {
+export interface CdpTarget {
   id: string;
   type: string;
   title?: string;
@@ -15,6 +22,7 @@ interface CdpTarget {
 interface CdpSession {
   ws: WebSocket;
   targetId: string;
+  checkHealth: () => void;
   close: () => void;
 }
 
@@ -32,11 +40,14 @@ function readDevToolsPortFile(): number | null {
   }
 }
 
-function isHubPage(target: CdpTarget): boolean {
+export function isHubPage(target: CdpTarget): boolean {
   if (target.type !== 'page' || !target.webSocketDebuggerUrl || !target.url) return false;
   try {
     const u = new URL(target.url);
-    return u.protocol === 'https:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
+    return (
+      (u.protocol === 'https:' || u.protocol === 'http:') &&
+      (u.hostname === '127.0.0.1' || u.hostname === 'localhost')
+    );
   } catch {
     return false;
   }
@@ -49,12 +60,15 @@ export function startCdpHost(
 ): {
   stop: () => void;
   isAttached: () => boolean;
+  getDiagnostics: () => CdpDiagnostics;
   notifyRefresh: () => void;
   navigateConversation: (conversationId: string) => boolean;
 } {
   let stopped = false;
   let scriptCache = '';
   let scriptHash = '';
+  let pollSeq = 0;
+  let lastDiag: CdpDiagnostics = { status: 'no_port', port: null, targetUrl: null, detail: null };
   const sessions = new Map<string, CdpSession>();
 
   const loadScript = (): { code: string; hash: string } | null => {
@@ -186,6 +200,23 @@ export function startCdpHost(
     const session: CdpSession = {
       ws,
       targetId: target.id,
+      checkHealth: () => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        try {
+          ws.send(
+            JSON.stringify({
+              id: 999990,
+              method: 'Runtime.evaluate',
+              params: {
+                expression: 'Boolean(window.__antibarVersion && document.getElementById("antibar-sidebar-nav"))',
+                returnByValue: true,
+              },
+            }),
+          );
+        } catch {
+          // Ignore send failure
+        }
+      },
       close: () => {
         try {
           ws.close();
@@ -208,10 +239,20 @@ export function startCdpHost(
     });
 
     ws.addEventListener('message', (event) => {
-      let msg: { method?: string; params?: { name?: string; payload?: string } };
+      let msg: {
+        id?: number;
+        method?: string;
+        params?: { name?: string; payload?: string };
+        result?: { result?: { value?: unknown } };
+      };
       try {
         msg = JSON.parse(String(event.data)) as typeof msg;
       } catch {
+        return;
+      }
+      if (msg.id === 999990 && msg.result?.result?.value === false) {
+        send('Runtime.addBinding', { name: '__antibarRpc' });
+        injectNow();
         return;
       }
       if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antibarRpc') {
@@ -237,26 +278,37 @@ export function startCdpHost(
 
   async function pollTargets(): Promise<void> {
     if (stopped) return;
+    pollSeq++;
     const port = readDevToolsPortFile();
-    if (!port) return;
+    if (!port) {
+      lastDiag = { status: 'no_port', port: null, targetUrl: null, detail: null };
+      return;
+    }
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 2500);
       let list: CdpTarget[];
       try {
         const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: controller.signal });
-        if (!res.ok) return;
+        if (!res.ok) {
+          lastDiag = { status: 'port_unreachable', port, targetUrl: null, detail: `HTTP ${res.status}` };
+          return;
+        }
         list = (await res.json()) as CdpTarget[];
       } finally {
         clearTimeout(timer);
       }
 
       const liveIds = new Set<string>();
+      let firstTargetUrl: string | null = null;
       for (const target of list) {
         if (!isHubPage(target)) continue;
+        if (!firstTargetUrl && target.url) firstTargetUrl = target.url;
         liveIds.add(target.id);
         if (!sessions.has(target.id)) {
           attachTarget(target);
+        } else if (pollSeq % 3 === 0) {
+          sessions.get(target.id)?.checkHealth();
         }
       }
       for (const [id, sess] of sessions.entries()) {
@@ -265,8 +317,17 @@ export function startCdpHost(
           sessions.delete(id);
         }
       }
-    } catch {
-      // Antigravity debug port unavailable or restarting
+      lastDiag =
+        liveIds.size > 0
+          ? { status: 'connected', port, targetUrl: firstTargetUrl, detail: null }
+          : { status: 'no_target', port, targetUrl: null, detail: null };
+    } catch (err) {
+      lastDiag = {
+        status: 'port_unreachable',
+        port,
+        targetUrl: null,
+        detail: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -278,6 +339,7 @@ export function startCdpHost(
 
   return {
     isAttached: () => sessions.size > 0,
+    getDiagnostics: () => ({ ...lastDiag }),
     notifyRefresh: () => {
       for (const sess of sessions.values()) {
         try {

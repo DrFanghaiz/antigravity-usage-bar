@@ -15,6 +15,7 @@ import {
   verifyBufferSha256,
 } from '../.test-dist/server/updater.js';
 import { PLUGIN_VERSION, UsageCore } from '../.test-dist/server/usageCore.js';
+import { isHubPage } from '../.test-dist/sidecar/cdpHost.js';
 
 test('normalizeVersion strips leading v and whitespace', () => {
   assert.equal(normalizeVersion('v2.1.0'), '2.1.0');
@@ -158,6 +159,16 @@ test('parseChecksumText, verifyBufferSha256, and UpdateManager SHA-256 verificat
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('isHubPage accepts both http and https localhost targets and rejects non-hub targets', () => {
+  assert.equal(isHubPage({ id: '1', type: 'page', url: 'http://127.0.0.1:64449/c/abc', webSocketDebuggerUrl: 'ws://127.0.0.1:64446/devtools/page/1' }), true);
+  assert.equal(isHubPage({ id: '2', type: 'page', url: 'https://127.0.0.1:60042/c/abc', webSocketDebuggerUrl: 'ws://127.0.0.1:64446/devtools/page/2' }), true);
+  assert.equal(isHubPage({ id: '3', type: 'page', url: 'http://localhost:8080/', webSocketDebuggerUrl: 'ws://127.0.0.1:64446/devtools/page/3' }), true);
+  assert.equal(isHubPage({ id: '4', type: 'page', url: 'data:text/html,<h1>Hi</h1>', webSocketDebuggerUrl: 'ws://127.0.0.1:64446/devtools/page/4' }), false);
+  assert.equal(isHubPage({ id: '5', type: 'page', url: 'devtools://devtools/bundled/inspector.html', webSocketDebuggerUrl: 'ws://127.0.0.1:64446/devtools/page/5' }), false);
+  assert.equal(isHubPage({ id: '6', type: 'iframe', url: 'http://127.0.0.1:64449/', webSocketDebuggerUrl: 'ws://127.0.0.1:64446/devtools/page/6' }), false);
+  assert.equal(isHubPage({ id: '7', type: 'page', url: 'https://example.com/', webSocketDebuggerUrl: 'ws://127.0.0.1:64446/devtools/page/7' }), false);
 });
 
 test('UsageCore.getSidebarStatus exposes cached update availability and clears when up to date', async () => {

@@ -249,6 +249,10 @@ const CSS_TEXT = `
 .ab-pop-mval{font-variant-numeric:tabular-nums;white-space:nowrap}
 .ab-pop-tag{font-size:10px;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--primary,#2F75C3) 12%,transparent);color:var(--primary,#2F75C3);font-weight:600}
 .ab-pop-foot{font-size:10.5px;color:var(--muted-foreground,#71717A);line-height:1.4}
+.ab-pop-alert{
+  padding:6px 8px;border-radius:7px;font-size:11px;line-height:1.35;
+  background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.28);color:#B45309;
+}
 .${TURN_CLASS}{
   display:inline-flex;align-items:center;gap:4px;
   white-space:nowrap;font-variant-numeric:tabular-nums;
@@ -941,6 +945,10 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
           : '';
       const unbenchNote = unbenchList.length > 0 ? ` / ${unbenchList.join(', ')}` : '';
       const wkBtn = l === 'zh' ? '周' : 'Wk';
+      const convAlertHtml =
+        cs.contextAlert === 'high_turn_burn' || cs.contextAlert === 'low_cache_hit'
+          ? `<div class="ab-pop-alert">${esc(t(l, cs.contextAlert === 'high_turn_burn' ? 'ctxHighBurnTip' : 'ctxLowCacheTip'))}</div>`
+          : '';
       convPopEl.innerHTML = `
         <div class="ab-pop-head">
           <span class="ab-pop-title">${esc(t(l, 'convEstTitle'))}${isIncomplete ? `<span class="ab-pop-tag">${esc(t(l, 'partialTag'))}</span>` : ''}</span>
@@ -966,6 +974,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
           <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colReq'))}</span><span class="ab-pop-v">${cs.requestCount}</span></div>
         </div>
         ${modelsHtml}
+        ${convAlertHtml}
         <div class="ab-pop-foot">${esc(planLabel(est5h.planKey))} / ${esc(isIndirect ? t(l, 'indirectTag') : 'ModelDial')}${esc(unbenchNote)}</div>
       `;
     } else {
@@ -1021,6 +1030,11 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         ? `<div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'subagentShareLabel'))}</span><span class="ab-pop-v">${Math.min(100, (subToks / tu.totalTokens) * 100).toFixed(0)}% (${esc(fmtCompactTokens(subToks, l))} / ${tu.subagentRequests ?? 0})</span></div>`
         : '';
 
+    const turnAlertHtml =
+      tu.contextAlert === 'high_turn_burn' || tu.contextAlert === 'low_cache_hit'
+        ? `<div class="ab-pop-alert">${esc(t(l, tu.contextAlert === 'high_turn_burn' ? 'ctxHighBurnTip' : 'ctxLowCacheTip'))}</div>`
+        : '';
+
     turnPopEl.setAttribute('aria-label', t(l, 'turnEstTitle'));
     turnPopEl.innerHTML = `
       <div class="ab-pop-head">
@@ -1049,6 +1063,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         ${subRow}
       </div>
       ${modelsHtml}
+      ${turnAlertHtml}
       <div class="ab-pop-foot">${esc(planLabel(est5h.planKey))} / ${esc(isIndirect ? t(l, 'indirectTag') : 'ModelDial')}</div>
     `;
     turnPopEl.setAttribute('data-open', '1');

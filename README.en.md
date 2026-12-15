@@ -98,7 +98,7 @@ Please install Antigravity Usage Bar from https://github.com/DrFanghaiz/antigrav
 <details>
 <summary><strong>Option B: Manual Offline ZIP Install (No Build Tools Required)</strong></summary>
 
-1. Download **`antigravity-usage-bar-v2.3.0.zip`** from the [latest GitHub Release](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest).
+1. Download **`antigravity-usage-bar-v2.3.1.zip`** from the [latest GitHub Release](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest).
 2. Extract the archive contents directly into:
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\
@@ -154,7 +154,7 @@ npm run install:local
 
 ```powershell
 npm install            # Install dependencies
-npm test               # TypeScript check + 17 unit tests (node:test)
+npm test               # TypeScript check + 26 unit tests (node:test)
 npm run build          # Bundle MCP server, sidecar, native injector & UI to dist/
 npm run package        # Build release ZIP + SHA-256 digest
 npm run install:local  # Deploy locally to %USERPROFILE%\.gemini\config\plugins\
@@ -176,7 +176,7 @@ npm run uninstall:local # Remove local plugin installation
 │   ├── shared/                     # Shared TypeScript contracts & zh/en localization
 │   ├── sidecar/                    # Local HTTP sidecar, dashboard host & CDP bridge
 │   └── ui/                         # 3-tab dashboard controller, styling & web bundles
-└── tests/                          # Unit tests (17/17 passing)
+└── tests/                          # Unit tests (26/26 passing)
 ```
 
 </details>

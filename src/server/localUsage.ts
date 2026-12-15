@@ -5,8 +5,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type {
   AntigravityPlanKey,
+  ContextAlertKind,
   ConversationRankItem,
   ConversationUsageSummary,
+  CustomModelRate,
   DailyUsageBucket,
   HeatmapBucket,
   InlineDisplayMode,
@@ -213,7 +215,11 @@ export function collectRangeRecords(
   return [...dedup.values()];
 }
 
-export function aggregateRecords(records: UsageRecord[], dateKeys: string[] = []): AggregatedUsage {
+export function aggregateRecords(
+  records: UsageRecord[],
+  dateKeys: string[] = [],
+  customRates?: Record<string, CustomModelRate>,
+): AggregatedUsage {
   const modelMap = new Map<string, ModelUsageSummary>();
   const dayMap = new Map<string, DailyUsageBucket>();
   for (const dateKey of dateKeys) {
@@ -251,6 +257,7 @@ export function aggregateRecords(records: UsageRecord[], dateKeys: string[] = []
       rec.inputTokens,
       rec.cacheReadTokens,
       rec.outputTokens,
+      customRates,
     );
 
     let mEntry = modelMap.get(rec.model);
@@ -373,6 +380,7 @@ export class LocalUsageReader {
     validUntilMs: number;
     buckets: HeatmapBucket[];
   } | null = null;
+  private lastCustomRatesKey = '';
   private titleCache: { stamp: string; titles: Map<string, string> } | null = null;
 
   constructor(appDataDir = join(homedir(), '.gemini', 'antigravity')) {
@@ -812,8 +820,14 @@ export class LocalUsageReader {
     skipExtras = false,
     calibrationWeeklyFactor = 1,
     poolCalibration?: PoolCalibration,
+    customRates?: Record<string, CustomModelRate>,
   ): RangeUsageSummary {
     const pricingSource = `${GOOGLE_AI_STUDIO_PRICING_SOURCE} (核对 ${PRICING_VERIFIED_AT})`;
+    const customRatesKey = customRates ? JSON.stringify(customRates) : '';
+    if (customRatesKey !== this.lastCustomRatesKey) {
+      this.lastCustomRatesKey = customRatesKey;
+      this.heatmapCache = null;
+    }
     const DatabaseSync = getDatabaseSync();
 
     if (!DatabaseSync) {
@@ -928,7 +942,7 @@ export class LocalUsageReader {
 
     const records = Array.from(dedup.values());
     const dateKeys = listLocalDatesInRange(startMs, endMs);
-    const agg = aggregateRecords(records, dateKeys);
+    const agg = aggregateRecords(records, dateKeys, customRates);
     const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
     const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
     const estimate = windowKind === 'weekly' ? estimateWeekly : estimate5h;
@@ -976,7 +990,7 @@ export class LocalUsageReader {
       }
       for (const bucket of agg.dailyBuckets) {
         const dayRecs = recordsByDay.get(bucket.dateKey) ?? [];
-        const dayModels = dayRecs.length > 0 ? aggregateRecords(dayRecs).models : [];
+        const dayModels = dayRecs.length > 0 ? aggregateRecords(dayRecs, [], customRates).models : [];
         bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0, calibration5hFactor, poolCalibration);
         bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0, calibrationWeeklyFactor, poolCalibration);
       }
@@ -997,7 +1011,7 @@ export class LocalUsageReader {
       if (recs.length === 0) {
         return { startMs: bStart, endMs: bEnd, requestCount: 0, totalTokens: 0, apiEquivalentUsd: 0, estPercent: 0 };
       }
-      const bAgg = aggregateRecords(recs);
+      const bAgg = aggregateRecords(recs, [], customRates);
       const bEst = estimateQuotaUsage(
         bAgg.models,
         benchmarkEntries,
@@ -1034,7 +1048,7 @@ export class LocalUsageReader {
         if (!hb) continue;
         hb.requestCount += 1;
         hb.totalTokens += rec.totalTokens;
-        const eq = calculateApiEquivalentUsd(rec.model, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+        const eq = calculateApiEquivalentUsd(rec.model, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens, customRates);
         if (eq) {
           hb.apiEquivalentUsd += eq.usd;
         }
@@ -1071,7 +1085,7 @@ export class LocalUsageReader {
       .sort(([, a], [, b]) => b.totalTokens - a.totalTokens || b.lastActivityMs - a.lastActivityMs)
       .slice(0, 8)
       .map(([conversationId, entry]) => {
-        const convAgg = aggregateRecords(entry.recs);
+        const convAgg = aggregateRecords(entry.recs, [], customRates);
         return {
           conversationId,
           title: convTitles.get(conversationId),
@@ -1126,10 +1140,11 @@ export class LocalUsageReader {
     calibration5hFactor = 1,
     calibrationWeeklyFactor = 1,
     poolCalibration?: PoolCalibration,
+    customRates?: Record<string, CustomModelRate>,
   ): ConversationUsageSummary {
     return this.summarizeConversationBundle(
       conversationId, [], benchmarkEntries, planKey, windowKind, displayMode,
-      calibration5hFactor, calibrationWeeklyFactor, false, poolCalibration,
+      calibration5hFactor, calibrationWeeklyFactor, false, poolCalibration, customRates,
     ).conversation;
   }
 
@@ -1144,6 +1159,7 @@ export class LocalUsageReader {
     calibrationWeeklyFactor = 1,
     includeAllTurns = false,
     poolCalibration?: PoolCalibration,
+    customRates?: Record<string, CustomModelRate>,
   ): { conversation: ConversationUsageSummary; turns: TurnUsageSummary[] } {
     const DatabaseSync = getDatabaseSync();
     const files = DatabaseSync && VALID_CONV_ID_RE.test(conversationId)
@@ -1155,11 +1171,11 @@ export class LocalUsageReader {
     return {
       conversation: this.buildConversationSummary(
         conversationId, files, benchmarkEntries, planKey, windowKind, displayMode,
-        calibration5hFactor, calibrationWeeklyFactor, poolCalibration,
+        calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates,
       ),
       turns: this.buildTurnSummaries(
         indices, files, benchmarkEntries, planKey, windowKind, displayMode,
-        calibration5hFactor, calibrationWeeklyFactor, poolCalibration,
+        calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates,
       ),
     };
   }
@@ -1174,6 +1190,7 @@ export class LocalUsageReader {
     calibration5hFactor: number,
     calibrationWeeklyFactor: number,
     poolCalibration?: PoolCalibration,
+    customRates?: Record<string, CustomModelRate>,
   ): ConversationUsageSummary {
     if (!files) {
       const u5 = unavailableEstimate(planKey, '5h', '无法读取会话数据库');
@@ -1230,9 +1247,10 @@ export class LocalUsageReader {
     }
 
     const records = Array.from(dedup.values());
-    const agg = aggregateRecords(records);
+    const agg = aggregateRecords(records, [], customRates);
     const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
     const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
+    const contextAlert = computeContextAlert(agg.inputTokens, agg.cacheReadTokens, agg.totalTokens, estimateWeekly, true);
 
     return {
       conversationId,
@@ -1253,6 +1271,7 @@ export class LocalUsageReader {
       estimate5h,
       estimateWeekly,
       models: agg.models,
+      contextAlert,
     };
   }
 
@@ -1266,6 +1285,7 @@ export class LocalUsageReader {
     calibration5hFactor = 1,
     calibrationWeeklyFactor = 1,
     poolCalibration?: PoolCalibration,
+    customRates?: Record<string, CustomModelRate>,
   ): TurnUsageSummary[] {
     const DatabaseSync = getDatabaseSync();
     const files = DatabaseSync && VALID_CONV_ID_RE.test(conversationId)
@@ -1273,7 +1293,7 @@ export class LocalUsageReader {
       : null;
     return this.buildTurnSummaries(
       turnIndices, files, benchmarkEntries, planKey, windowKind, displayMode,
-      calibration5hFactor, calibrationWeeklyFactor, poolCalibration,
+      calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates,
     );
   }
 
@@ -1287,6 +1307,7 @@ export class LocalUsageReader {
     calibration5hFactor: number,
     calibrationWeeklyFactor: number,
     poolCalibration?: PoolCalibration,
+    customRates?: Record<string, CustomModelRate>,
   ): TurnUsageSummary[] {
     if (turnIndices.length === 0) return [];
     if (!files) {
@@ -1404,10 +1425,11 @@ export class LocalUsageReader {
         };
       }
       const records = Array.from(recMap.values());
-      const agg = aggregateRecords(records);
+      const agg = aggregateRecords(records, [], customRates);
       const sub = subStatsByTurn.get(turnIndex) ?? { tokens: 0, requests: 0 };
       const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
       const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
+      const contextAlert = computeContextAlert(agg.inputTokens, agg.cacheReadTokens, agg.totalTokens, estimateWeekly, false);
       return {
         turnIndex,
         status: records.length === 0 ? 'zero' : 'complete',
@@ -1426,9 +1448,31 @@ export class LocalUsageReader {
         estimate: windowKind === 'weekly' ? estimateWeekly : estimate5h,
         estimate5h,
         estimateWeekly,
+        contextAlert,
       };
     });
   }
+}
+
+function computeContextAlert(
+  inputTokens: number,
+  cacheReadTokens: number,
+  totalTokens: number,
+  estimateWeekly: QuotaEstimateResult,
+  isConversation: boolean,
+): ContextAlertKind | null {
+  const weeklyMax = estimateWeekly.maxPercent ?? 0;
+  const burnCutoff = isConversation ? 25 : 5;
+  const tokCutoff = isConversation ? 30_000_000 : 8_000_000;
+  if (((estimateWeekly.status === 'ok' || estimateWeekly.status === 'partial') && weeklyMax >= burnCutoff) || totalTokens >= tokCutoff) {
+    return 'high_turn_burn';
+  }
+  const totalIn = inputTokens + cacheReadTokens;
+  const cacheFloor = isConversation ? 1_000_000 : 500_000;
+  if (totalIn >= cacheFloor && cacheReadTokens / totalIn < 0.25) {
+    return 'low_cache_hit';
+  }
+  return null;
 }
 
 function unavailableEstimate(

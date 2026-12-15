@@ -3,6 +3,31 @@ export type AntigravityPlanKey = 'pro' | 'ultra5x' | 'ultra20x';
 export type QuotaWindowKind = '5h' | 'weekly';
 export type InlineDisplayMode = '5h' | 'weekly' | 'both';
 export type UiLocale = 'auto' | 'zh' | 'en';
+export type CdpDiagnosticStatus = 'connected' | 'no_port' | 'port_unreachable' | 'no_target' | 'disabled';
+export type ContextAlertKind = 'high_turn_burn' | 'low_cache_hit';
+
+export interface CustomModelRate {
+  inputPerMillionUsd: number;
+  cacheReadPerMillionUsd: number;
+  outputPerMillionUsd: number;
+}
+
+export interface CdpDiagnostics {
+  status: CdpDiagnosticStatus;
+  port: number | null;
+  targetUrl: string | null;
+  detail: string | null;
+}
+
+export interface PeriodComparison {
+  currentTokens: number;
+  prevTokens: number;
+  deltaPercent: number | null;
+  currentUsd: number | null;
+  prevUsd: number | null;
+  currentRequests: number;
+  prevRequests: number;
+}
 
 export interface QuotaModelItem {
   label: string;
@@ -237,6 +262,7 @@ export interface ConversationUsageSummary {
   estimate5h: QuotaEstimateResult;
   estimateWeekly: QuotaEstimateResult;
   models: ModelUsageSummary[];
+  contextAlert?: ContextAlertKind | null;
 }
 
 export interface TurnUsageSummary {
@@ -257,6 +283,7 @@ export interface TurnUsageSummary {
   estimate: QuotaEstimateResult;
   estimate5h: QuotaEstimateResult;
   estimateWeekly: QuotaEstimateResult;
+  contextAlert?: ContextAlertKind | null;
 }
 
 export interface UserPreferences {
@@ -266,6 +293,7 @@ export interface UserPreferences {
   lowQuotaThreshold?: number;
   locale?: UiLocale;
   calibrationResetAtMs?: number;
+  customModelRates?: Record<string, CustomModelRate>;
 }
 
 export interface QuotaBurnEstimate {
@@ -359,4 +387,6 @@ export interface UsageDashboardPayload {
   };
   update?: UpdateStateSnapshot;
   cdpAttached?: boolean;
+  cdpDiagnostics?: CdpDiagnostics;
+  weekComparison?: PeriodComparison;
 }

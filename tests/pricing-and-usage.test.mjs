@@ -645,3 +645,64 @@ test('CalibrationEngine calibrates multi-pool 5h and weekly segments and honors 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('calculateApiEquivalentUsd prices Claude 4.6 models and supports custom rate overrides', () => {
+  const claudeSonnet = calculateApiEquivalentUsd('Claude Sonnet 4.6 (Thinking)', 1_000_000, 1_000_000, 100_000);
+  assert.ok(claudeSonnet);
+  // 1M * 3 + 1M * 0.3 + 0.1M * 15 = 3 + 0.3 + 1.5 = 4.80
+  assert.equal(Number(claudeSonnet.usd.toFixed(4)), 4.8);
+
+  const claudeOpus = calculateApiEquivalentUsd('Claude Opus 4.6 (Thinking)', 1_000_000, 0, 100_000);
+  assert.ok(claudeOpus);
+  // 1M * 5 + 0.1M * 25 = 5 + 2.5 = 7.50
+  assert.equal(Number(claudeOpus.usd.toFixed(4)), 7.5);
+
+  // Unpriced codename returns null by default, and uses customRates when provided
+  assert.equal(calculateApiEquivalentUsd('Claude Opus 5.5 (High)', 1_000_000, 0, 100_000), null);
+  const overridden = calculateApiEquivalentUsd('Claude Opus 5.5 (High)', 1_000_000, 500_000, 100_000, {
+    'Claude Opus 5.5 (High)': {
+      inputPerMillionUsd: 6,
+      cacheReadPerMillionUsd: 0.6,
+      outputPerMillionUsd: 30,
+    },
+  });
+  assert.ok(overridden);
+  // 1M * 6 + 0.5M * 0.6 + 0.1M * 30 = 6 + 0.3 + 3 = 9.30
+  assert.equal(Number(overridden.usd.toFixed(4)), 9.3);
+});
+
+test('LocalUsageReader flags context alerts for low cache hit or heavy turn burn', () => {
+  const root = mkdtempSync(join(tmpdir(), 'antibar-ctx-alert-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const convDir = join(appDir, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+
+    const t0 = Date.UTC(2026, 11, 10, 10, 0, 0);
+    const db = new DatabaseSync(join(convDir, 'conv-ctx.db'));
+    db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    db.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-ctx', 'conv-ctx');
+    const insStep = db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)');
+    const insGen = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
+
+    // Turn 0: 800K uncached input, 50K cache read (< 25% cache hit, >= 500K totalIn) => low_cache_hit
+    insStep.run(0, 14, buildStepMetadata(t0));
+    insStep.run(1, 15, buildStepMetadata(t0 + 1000));
+    insGen.run(1, buildGenMetadata({ stepIdx: 1, modelName: 'Gemini 4 Neon (High)', input: 800_000, cache: 50_000, output: 10_000, requestId: 'ctx-1' }));
+
+    // Turn 1: 9M tokens => high_turn_burn
+    insStep.run(2, 14, buildStepMetadata(t0 + 5000));
+    insStep.run(3, 15, buildStepMetadata(t0 + 6000));
+    insGen.run(2, buildGenMetadata({ stepIdx: 3, modelName: 'Gemini 4 Hydrogen (High)', input: 1_000_000, cache: 8_000_000, output: 50_000, requestId: 'ctx-2' }));
+    db.close();
+
+    const reader = new LocalUsageReader(appDir);
+    const turns = reader.summarizeTurns('conv-ctx', [0, 1], FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both');
+    assert.equal(turns[0].contextAlert, 'low_cache_hit');
+    assert.equal(turns[1].contextAlert, 'high_turn_burn');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

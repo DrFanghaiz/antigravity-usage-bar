@@ -2,8 +2,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   AntigravityPlanKey,
+  CdpDiagnostics,
   ConversationUsageSummary,
+  CustomModelRate,
   InlineDisplayMode,
+  PeriodComparison,
   QuotaWindowKind,
   RangePreset,
   SidebarQuotaSummary,
@@ -20,8 +23,34 @@ import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
 import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.3.0';
+export const PLUGIN_VERSION = '2.3.1';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
+const DAY_MS = 86_400_000;
+
+function sanitizeCustomRates(raw: unknown): Record<string, CustomModelRate> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, CustomModelRate> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = String(k || '').trim();
+    if (!key || key.length > 100 || !v || typeof v !== 'object') continue;
+    const obj = v as Record<string, unknown>;
+    const inp = Number(obj.inputPerMillionUsd);
+    const cache = Number(obj.cacheReadPerMillionUsd);
+    const outRate = Number(obj.outputPerMillionUsd);
+    if (
+      Number.isFinite(inp) && inp >= 0 && inp <= 10_000 &&
+      Number.isFinite(cache) && cache >= 0 && cache <= 10_000 &&
+      Number.isFinite(outRate) && outRate >= 0 && outRate <= 10_000
+    ) {
+      out[key] = {
+        inputPerMillionUsd: inp,
+        cacheReadPerMillionUsd: cache,
+        outputPerMillionUsd: outRate,
+      };
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 export class UsageCore {
   readonly dataDir: string;
@@ -36,6 +65,8 @@ export class UsageCore {
   private lastQuotaSnapshot: Awaited<ReturnType<typeof fetchLiveQuota>> | null = null;
   private inFlightFetch: Promise<Awaited<ReturnType<typeof fetchLiveQuota>>> | null = null;
   private cdpStatusProvider: (() => boolean) | null = null;
+  private cdpDiagnosticsProvider: (() => CdpDiagnostics) | null = null;
+  private weekCompareCache: { computedAtMs: number; key: string; data: PeriodComparison } | null = null;
 
   constructor(dataDir: string, appDataDir: string) {
     this.dataDir = dataDir;
@@ -50,6 +81,10 @@ export class UsageCore {
 
   setCdpStatusProvider(provider: () => boolean): void {
     this.cdpStatusProvider = provider;
+  }
+
+  setCdpDiagnosticsProvider(provider: () => CdpDiagnostics): void {
+    this.cdpDiagnosticsProvider = provider;
   }
 
   private loadPreferences(): void {
@@ -84,6 +119,7 @@ export class UsageCore {
             typeof val.calibrationResetAtMs === 'number' && Number.isFinite(val.calibrationResetAtMs) && val.calibrationResetAtMs > 0
               ? val.calibrationResetAtMs
               : undefined;
+          const customModelRates = sanitizeCustomRates(val.customModelRates);
           this.prefsByAccount.set(acct, {
             planKey,
             windowKind,
@@ -91,6 +127,7 @@ export class UsageCore {
             lowQuotaThreshold,
             locale,
             calibrationResetAtMs,
+            ...(customModelRates ? { customModelRates } : {}),
           });
         }
       }
@@ -167,6 +204,10 @@ export class UsageCore {
       typeof patch.calibrationResetAtMs === 'number' && Number.isFinite(patch.calibrationResetAtMs) && patch.calibrationResetAtMs > 0
         ? patch.calibrationResetAtMs
         : preferences.calibrationResetAtMs;
+    const nextCustomRates =
+      patch.customModelRates !== undefined
+        ? sanitizeCustomRates(patch.customModelRates)
+        : preferences.customModelRates;
     const next: UserPreferences = {
       planKey:
         patch.planKey === 'pro' || patch.planKey === 'ultra5x' || patch.planKey === 'ultra20x'
@@ -182,6 +223,7 @@ export class UsageCore {
       lowQuotaThreshold: nextThreshold,
       locale: nextLocale,
       calibrationResetAtMs: nextResetAtMs,
+      ...(nextCustomRates ? { customModelRates: nextCustomRates } : {}),
     };
     this.prefsByAccount.set(accountHash, next);
     this.savePreferences();
@@ -291,7 +333,61 @@ export class UsageCore {
       false,
       cal.factorWeekly,
       cal.byPool,
+      preferences.customModelRates,
     );
+
+    const compareKey = `${accountHash}::${JSON.stringify(preferences.customModelRates ?? {})}`;
+    let weekComparison: PeriodComparison | undefined;
+    if (localUsage.status !== 'unavailable') {
+      if (this.weekCompareCache && this.weekCompareCache.key === compareKey && nowMs - this.weekCompareCache.computedAtMs < 60_000) {
+        weekComparison = this.weekCompareCache.data;
+      } else {
+        const curWeek = this.localUsage.summarizeRange(
+          'custom',
+          nowMs - 7 * DAY_MS,
+          nowMs,
+          modelDial.entries,
+          effectivePlanKey,
+          effectiveWindow,
+          cal.factor5h,
+          true,
+          cal.factorWeekly,
+          cal.byPool,
+          preferences.customModelRates,
+        );
+        const prevWeek = this.localUsage.summarizeRange(
+          'custom',
+          nowMs - 14 * DAY_MS,
+          nowMs - 7 * DAY_MS,
+          modelDial.entries,
+          effectivePlanKey,
+          effectiveWindow,
+          cal.factor5h,
+          true,
+          cal.factorWeekly,
+          cal.byPool,
+          preferences.customModelRates,
+        );
+        const deltaPercent =
+          prevWeek.totalTokens > 0
+            ? Number((((curWeek.totalTokens - prevWeek.totalTokens) / prevWeek.totalTokens) * 100).toFixed(1))
+            : curWeek.totalTokens === 0
+              ? 0
+              : null;
+        weekComparison = {
+          currentTokens: curWeek.totalTokens,
+          prevTokens: prevWeek.totalTokens,
+          deltaPercent,
+          currentUsd: curWeek.apiEquivalentUsd,
+          prevUsd: prevWeek.apiEquivalentUsd,
+          currentRequests: curWeek.totalRequests,
+          prevRequests: prevWeek.totalRequests,
+        };
+        this.weekCompareCache = { computedAtMs: nowMs, key: compareKey, data: weekComparison };
+      }
+    }
+
+    const cdpDiagnostics = this.cdpDiagnosticsProvider ? this.cdpDiagnosticsProvider() : undefined;
 
     return {
       pluginVersion: PLUGIN_VERSION,
@@ -317,7 +413,9 @@ export class UsageCore {
         resetAtMs: cal.resetAtMs,
       },
       update: this.updater.snapshot(),
-      cdpAttached: this.cdpStatusProvider ? this.cdpStatusProvider() : undefined,
+      cdpAttached: cdpDiagnostics ? cdpDiagnostics.status === 'connected' : (this.cdpStatusProvider ? this.cdpStatusProvider() : undefined),
+      cdpDiagnostics,
+      weekComparison,
     };
   }
 
@@ -378,7 +476,7 @@ export class UsageCore {
     turnIndices?: number[],
     includeAllTurns = false,
   ): { conversation: ConversationUsageSummary; turns: TurnUsageSummary[] } {
-    const { entries, effectivePlanKey, effectiveWindow, effectiveInlineMode, cal } = this.getInlineUsageContext();
+    const { entries, effectivePlanKey, effectiveWindow, effectiveInlineMode, cal, customModelRates } = this.getInlineUsageContext();
     return this.localUsage.summarizeConversationBundle(
       conversationId,
       turnIndices,
@@ -390,11 +488,12 @@ export class UsageCore {
       cal.factorWeekly,
       includeAllTurns,
       cal.byPool,
+      customModelRates,
     );
   }
 
   getTurnSummaries(conversationId: string, turnIndices: number[]): TurnUsageSummary[] {
-    const { entries, effectivePlanKey, effectiveWindow, effectiveInlineMode, cal } = this.getInlineUsageContext();
+    const { entries, effectivePlanKey, effectiveWindow, effectiveInlineMode, cal, customModelRates } = this.getInlineUsageContext();
     return this.localUsage.summarizeTurns(
       conversationId,
       turnIndices,
@@ -405,6 +504,7 @@ export class UsageCore {
       cal.factor5h,
       cal.factorWeekly,
       cal.byPool,
+      customModelRates,
     );
   }
 
@@ -421,6 +521,13 @@ export class UsageCore {
       Date.now(),
       preferences.calibrationResetAtMs ?? 0,
     );
-    return { entries, effectivePlanKey, effectiveWindow, effectiveInlineMode, cal };
+    return {
+      entries,
+      effectivePlanKey,
+      effectiveWindow,
+      effectiveInlineMode,
+      cal,
+      customModelRates: preferences.customModelRates,
+    };
   }
 }

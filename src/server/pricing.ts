@@ -7,7 +7,14 @@ export interface ModelPriceRate {
   verifiedAt: string;
 }
 
+export interface CustomModelRate {
+  inputPerMillionUsd: number;
+  cacheReadPerMillionUsd: number;
+  outputPerMillionUsd: number;
+}
+
 export const GOOGLE_AI_STUDIO_PRICING_SOURCE = 'https://aistudio.google.com/docs/pricing';
+export const ANTHROPIC_PRICING_SOURCE = 'https://www.anthropic.com/pricing';
 export const PRICING_VERIFIED_AT = '2026-12-02';
 
 /**
@@ -63,6 +70,22 @@ export const PUBLIC_MODEL_RATES: ModelPriceRate[] = [
     source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
     verifiedAt: PRICING_VERIFIED_AT,
   },
+  {
+    modelPrefix: 'claude-opus-4-6',
+    inputPerMillionUsd: 5.0,
+    cacheReadPerMillionUsd: 0.5,
+    outputPerMillionUsd: 25.0,
+    source: ANTHROPIC_PRICING_SOURCE,
+    verifiedAt: PRICING_VERIFIED_AT,
+  },
+  {
+    modelPrefix: 'claude-sonnet-4-6',
+    inputPerMillionUsd: 3.0,
+    cacheReadPerMillionUsd: 0.3,
+    outputPerMillionUsd: 15.0,
+    source: ANTHROPIC_PRICING_SOURCE,
+    verifiedAt: PRICING_VERIFIED_AT,
+  },
 ];
 
 export function normalizeModelKey(label: string): string {
@@ -81,9 +104,30 @@ export function normalizeModelKey(label: string): string {
     .replace(/-+/g, '-');
 }
 
-export function findPublicRate(modelLabel: string): ModelPriceRate | null {
+export function findPublicRate(
+  modelLabel: string,
+  customRates?: Record<string, CustomModelRate>,
+): ModelPriceRate | null {
   const key = normalizeModelKey(modelLabel);
   if (!key) return null;
+  if (customRates) {
+    const custom = customRates[key] ?? customRates[modelLabel];
+    if (
+      custom &&
+      Number.isFinite(custom.inputPerMillionUsd) &&
+      Number.isFinite(custom.cacheReadPerMillionUsd) &&
+      Number.isFinite(custom.outputPerMillionUsd)
+    ) {
+      return {
+        modelPrefix: key,
+        inputPerMillionUsd: Math.max(0, custom.inputPerMillionUsd),
+        cacheReadPerMillionUsd: Math.max(0, custom.cacheReadPerMillionUsd),
+        outputPerMillionUsd: Math.max(0, custom.outputPerMillionUsd),
+        source: 'Custom Rate',
+        verifiedAt: 'user',
+      };
+    }
+  }
   // Orchestrator / unverified partner models without an explicit public price remain unpriced.
   for (const rate of PUBLIC_MODEL_RATES) {
     if (key === rate.modelPrefix || key.startsWith(`${rate.modelPrefix}-`)) {
@@ -98,8 +142,9 @@ export function calculateApiEquivalentUsd(
   inputTokens: number,
   cacheReadTokens: number,
   outputTokens: number,
+  customRates?: Record<string, CustomModelRate>,
 ): { usd: number; source: string } | null {
-  const rate = findPublicRate(modelLabel);
+  const rate = findPublicRate(modelLabel, customRates);
   if (!rate) return null;
   const usd =
     (Math.max(0, inputTokens) * rate.inputPerMillionUsd +
@@ -108,6 +153,6 @@ export function calculateApiEquivalentUsd(
     1_000_000;
   return {
     usd,
-    source: `${rate.source} (${rate.verifiedAt})`,
+    source: rate.verifiedAt === 'user' ? 'Custom Rate' : `${rate.source} (${rate.verifiedAt})`,
   };
 }

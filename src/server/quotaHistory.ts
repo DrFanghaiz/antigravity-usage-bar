@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   CycleSegment,
@@ -41,6 +41,7 @@ export class QuotaHistoryStore {
   private lastRecordedSampleByKey = new Map<string, QuotaSample>();
   private readonly sampleFiles = new Map<string, { stamp: string; samples: QuotaSample[]; corruptLines: number }>();
   private writeError: string | null = null;
+  private prunedOnBoot = false;
 
   constructor(dataDir: string, sessionSeq = Date.now()) {
     this.baseDir = join(dataDir, 'quota-history');
@@ -157,6 +158,10 @@ export class QuotaHistoryStore {
     }
 
     if (lines.length === 0) return;
+    if (!this.prunedOnBoot) {
+      this.prunedOnBoot = true;
+      this.pruneOldSamples(30, tsMs);
+    }
     try {
       mkdirSync(dir, { recursive: true });
       appendFileSync(file, lines.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
@@ -165,6 +170,37 @@ export class QuotaHistoryStore {
     } catch (err) {
       this.writeError = err instanceof Error ? err.message : String(err);
     }
+  }
+
+  pruneOldSamples(maxAgeDays = 30, nowMs = Date.now()): number {
+    if (!existsSync(this.baseDir) || !Number.isFinite(maxAgeDays) || maxAgeDays < 1) return 0;
+    const cutoffKey = utcDateKey(nowMs - Math.floor(maxAgeDays) * DAY_MS);
+    let pruned = 0;
+    try {
+      for (const entry of readdirSync(this.baseDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const acctDir = join(this.baseDir, entry.name);
+        try {
+          for (const fileName of readdirSync(acctDir)) {
+            const m = fileName.match(/^(\d{4}-\d{2}-\d{2})\.jsonl$/);
+            if (!m || m[1] >= cutoffKey) continue;
+            const fullPath = join(acctDir, fileName);
+            try {
+              unlinkSync(fullPath);
+              this.sampleFiles.delete(fullPath);
+              pruned++;
+            } catch {
+              // Ignore locked or already deleted sample file
+            }
+          }
+        } catch {
+          // Ignore unreadable account directory
+        }
+      }
+    } catch {
+      // Ignore unreadable history root
+    }
+    return pruned;
   }
 
   loadSamples(accountHash: string, startMs: number, endMs: number): { samples: QuotaSample[]; corruptLines: number } {

@@ -98,7 +98,7 @@
 <details>
 <summary><strong>方式 B：手动下载离线 ZIP 安装（推荐人工操作，无需 Node 构建）</strong></summary>
 
-1. 前往 [GitHub Releases](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) 下载最新版 **`antigravity-usage-bar-v2.3.0.zip`**。
+1. 前往 [GitHub Releases](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) 下载最新版 **`antigravity-usage-bar-v2.3.1.zip`**。
 2. 将压缩包完整解压至以下目录（若目录已存在可直接覆盖）：
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\
@@ -156,7 +156,7 @@ npm run install:local
 
 ```powershell
 npm install            # 安装依赖
-npm test               # TypeScript 类型检查 + 17 项单元测试
+npm test               # TypeScript 类型检查 + 26 项单元测试
 npm run build          # 编译打包插件产物至 dist/antigravity-usage-bar/
 npm run package        # 生成离线分发 ZIP（含 SHA-256 校验输出）
 npm run install:local  # 安装 / 覆盖到本机 Antigravity 插件目录
@@ -178,7 +178,7 @@ npm run uninstall:local # 从本机移除插件目录
 │   ├── shared/                     # 共享数据结构、类型定义与中英国际化文案
 │   ├── sidecar/                    # Sidecar HTTP + Web UI + CDP Host 守护进程
 │   └── ui/                         # Usage Bar 三分页可视化面板与样式表
-└── tests/                          # Node 内置 test runner 单元测试（17/17）
+└── tests/                          # Node 内置 test runner 单元测试（26/26）
 ```
 
 </details>
