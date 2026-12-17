@@ -517,6 +517,7 @@ function resolveTierRatios(catalogEntries: ModelDialBenchmarkEntry[]): {
 }
 
 export type PoolCalibration = Record<string, { factor5h: number; factorWeekly: number }>;
+export type ModelCalibration = Record<string, { factor5h: number; factorWeekly: number }>;
 
 function isCalibrationFactor(factor: number): boolean {
   return Number.isFinite(factor) && factor >= 0.5 && factor <= 2;
@@ -527,7 +528,7 @@ function isCalibrationFactor(factor: number): boolean {
  * Uses API compute-cost (USD) as the primary scale so high-cache-hit sessions
  * accurately reflect Gemini 4's 95% cache discount, with 3x heavy-tier scaling
  * for Gemini 4 Carbon / Argon, empirical Hydrogen pool ratio, token-cap fallback
- * for unpriced models, and optional per-account empirical calibration.
+ * for unpriced models, and optional per-account / per-model empirical calibration.
  */
 export function estimateQuotaUsage(
   models: ModelUsageSummary[],
@@ -537,6 +538,7 @@ export function estimateQuotaUsage(
   hasRecords: boolean,
   calibrationFactor = 1,
   poolCalibration: PoolCalibration = {},
+  modelCalibration: ModelCalibration = {},
 ): QuotaEstimateResult {
   const globalCal = isCalibrationFactor(calibrationFactor) ? calibrationFactor : 1;
   let geminiCal: number | undefined;
@@ -604,7 +606,17 @@ export function estimateQuotaUsage(
     const directEntry = entryMap.get(key);
     const direct = directEntry ? entryForWindow(directEntry, windowKind) : { tokens: null, apiUsd: null };
     const isGooglePool = key.startsWith('gemini-');
-    const safeCal = (isGooglePool ? geminiCal : thirdPartyCal) ?? globalCal;
+    const modelCalEntry = modelCalibration[key];
+    const rawModelCal = modelCalEntry
+      ? windowKind === '5h'
+        ? modelCalEntry.factor5h
+        : modelCalEntry.factorWeekly
+      : undefined;
+    const modelCal =
+      rawModelCal !== undefined && rawModelCal !== 1 && isCalibrationFactor(rawModelCal)
+        ? rawModelCal
+        : undefined;
+    const safeCal = modelCal ?? (isGooglePool ? geminiCal : thirdPartyCal) ?? globalCal;
     const isHeavy3x = key.startsWith('gemini-4-carbon') || key.startsWith('gemini-4-argon');
     const isHydrogen = key.startsWith('gemini-4-hydrogen');
 

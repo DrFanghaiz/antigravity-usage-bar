@@ -292,32 +292,59 @@ function toneClass(pct: number | null): string {
   return '';
 }
 
+function renderHeroMetric(raw: string): string {
+  const s = raw.trim();
+  const m = s.match(/^(≈\s*\$?|[$])?([<>]?\d[\d.,–-]*)\s*(%|亿|万|[BMK])?(?:\s*(\(.+\)))?$/);
+  if (!m) {
+    return `<span class="kpi-hero-val">${esc(s)}</span>`;
+  }
+  const [, prefix, num, unit, note] = m;
+  return [
+    prefix ? `<span class="kpi-hero-prefix">${esc(prefix.trim())}</span>` : '',
+    `<span class="kpi-hero-val">${esc(num)}</span>`,
+    unit ? `<span class="kpi-hero-unit">${esc(unit)}</span>` : '',
+    note ? `<span class="kpi-hero-note">${esc(note)}</span>` : '',
+  ].join('');
+}
+
 function renderSparkline(points: SparklinePoint[], accessor: (p: SparklinePoint) => number, uid: string): string {
   const vals = points.length >= 2 ? points.map(accessor) : [0, 0];
   const maxVal = Math.max(...vals);
   const w = 220;
   const h = 30;
-  const padY = 3;
+  const padY = 4;
+  let lastX = w;
+  let lastY = h - padY;
   const coords = vals.map((v, i) => {
     const x = (i / Math.max(1, vals.length - 1)) * w;
     const ratio = maxVal > 0 ? v / maxVal : 0;
     const y = h - padY - ratio * (h - padY * 2);
+    if (i === vals.length - 1) {
+      lastX = x;
+      lastY = y;
+    }
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
   const lineD = `M ${coords.join(' L ')}`;
   const areaD = `${lineD} L ${w},${h} L 0,${h} Z`;
+  const endDot =
+    maxVal > 0
+      ? `<circle cx="${lastX.toFixed(1)}" cy="${lastY.toFixed(1)}" r="2.6" fill="var(--accent-line)" stroke="var(--bg-card)" stroke-width="1.2"/>`
+      : '';
 
   return `
     <div class="spark-wrap" aria-hidden="true">
       <svg class="spark-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
         <defs>
           <linearGradient id="sp-${esc(uid)}" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--accent-line)" stop-opacity="0.22"/>
+            <stop offset="0%" stop-color="var(--accent-line)" stop-opacity="0.18"/>
             <stop offset="100%" stop-color="var(--accent-line)" stop-opacity="0.01"/>
           </linearGradient>
         </defs>
+        <line x1="0" y1="${(h - padY).toFixed(1)}" x2="${w}" y2="${(h - padY).toFixed(1)}" stroke="var(--border-subtle)" stroke-width="1" vector-effect="non-scaling-stroke"/>
         <path d="${areaD}" fill="url(#sp-${esc(uid)})"/>
-        <path d="${lineD}" fill="none" stroke="var(--accent-line)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="${lineD}" fill="none" stroke="var(--accent-line)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+        ${endDot}
       </svg>
     </div>
   `;
@@ -479,8 +506,6 @@ export function createDashboardController(transport: DashboardTransport) {
     const tone = toneClass(pct);
     const pctText = pct !== null ? `${pct}%` : '—';
     const fillWidth = pct !== null ? Math.max(0, Math.min(100, pct)) : 0;
-    const circumference = 113.097;
-    const dashOffset = circumference * (1 - fillWidth / 100);
     const resetText = fmtCountdown(group.resetTimeMs, nowMs, loc);
     const isWeeklyCapped =
       group.resetTimeMs !== null &&
@@ -489,7 +514,7 @@ export function createDashboardController(transport: DashboardTransport) {
       pct < 100;
     const weeklyBadge = isWeeklyCapped
       ? `<span class="badge-soft badge-warn" title="${t(loc, 'weeklyCapHint')}">${esc(t(loc, 'weeklyCapped'))}</span>`
-      : '';
+      : `<span class="badge-soft badge-neutral">${esc(t(loc, 'quotaWindow5hBadge'))}</span>`;
     const etaBadge =
       burn?.etaMinutes !== null && burn?.etaMinutes !== undefined
         ? `<span class="badge-soft ${burn.isLow ? 'badge-warn' : 'badge-neutral'}" title="${burn.burnRatePpPerHour !== null ? `${burn.burnRatePpPerHour} pp/h` : ''}">${esc(fmtEtaMinutes(burn.etaMinutes, loc))}</span>`
@@ -506,25 +531,20 @@ export function createDashboardController(transport: DashboardTransport) {
 
     return `
       <article class="quota-row-card${lowCardCls}" aria-label="${esc(group.label)}">
-        <div class="quota-card-main">
-          <div class="quota-ring-wrap" role="progressbar" aria-label="${esc(group.label)} ${esc(pctText)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}">
-            <svg class="quota-ring" viewBox="0 0 44 44" aria-hidden="true">
-              <circle class="quota-ring-track" cx="22" cy="22" r="18" fill="none" stroke-width="4" />
-              <circle class="quota-ring-fill ${tone || 'ok'}" cx="22" cy="22" r="18" fill="none" stroke-width="4" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 22 22)" />
-            </svg>
-            <span class="quota-ring-text ${tone}">${esc(pctText)}</span>
+        <div class="quota-card-top">
+          <div class="quota-group-name" title="${esc(group.label)}">${esc(group.label)} ${weeklyBadge} ${etaBadge}</div>
+          <div class="quota-pct-display ${tone}">
+            <span class="quota-pct-num">${pct !== null ? esc(pct) : '—'}</span>${pct !== null ? '<span class="quota-pct-unit">%</span>' : ''}
           </div>
-          <div class="quota-body">
-            <div class="quota-card-head">
-              <div class="quota-group-name" title="${esc(group.label)}">${esc(group.label)} ${weeklyBadge} ${etaBadge}</div>
-            </div>
-            <div class="quota-card-meta">
-              <span>${esc(resetText)}</span>
-              <button type="button" class="btn btn-ghost" data-action="toggle-group" data-group="${esc(group.key)}" aria-expanded="${isExpanded}">
-                ${group.models.length} ${esc(t(loc, 'modelsCountUnit'))} ${isExpanded ? '▴' : '▾'}
-              </button>
-            </div>
-          </div>
+        </div>
+        <div class="quota-bar-track" role="progressbar" aria-label="${esc(group.label)} ${esc(pctText)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}">
+          <div class="quota-bar-fill ${tone || 'ok'}" style="width:${fillWidth.toFixed(1)}%"></div>
+        </div>
+        <div class="quota-card-meta">
+          <span>${esc(resetText)}</span>
+          <button type="button" class="btn btn-ghost" data-action="toggle-group" data-group="${esc(group.key)}" aria-expanded="${isExpanded}">
+            ${group.models.length} ${esc(t(loc, 'modelsCountUnit'))} ${isExpanded ? '▴' : '▾'}
+          </button>
         </div>
         ${chips}
       </article>
@@ -546,16 +566,16 @@ export function createDashboardController(transport: DashboardTransport) {
 
     const W = 680;
     const H = 112;
-    const padL = 28;
-    const padR = 8;
-    const padT = 8;
-    const padB = 18;
+    const padL = 2;
+    const padR = 2;
+    const padT = 6;
+    const padB = 6;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const xOf = (ts: number) => padL + ((ts - minT) / (maxT - minT)) * plotW;
     const yOf = (pct: number) => padT + (1 - Math.max(0, Math.min(100, pct)) / 100) * plotH;
 
-    const colors = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6'];
+    const colors = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)'];
     const resetXs = new Set<number>();
     const pathsHtml = valid
       .map((s, idx) => {
@@ -573,14 +593,14 @@ export function createDashboardController(transport: DashboardTransport) {
             if (p.isReset && prevY !== y) resetXs.add(Math.round(x));
           }
         }
-        return `<path d="${coords.join(' ')}" fill="none" stroke="${col}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
+        return `<path d="${coords.join(' ')}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`;
       })
       .join('');
 
     const resetLines = Array.from(resetXs)
       .map(
         (rx) =>
-          `<line x1="${rx}" y1="${padT}" x2="${rx}" y2="${padT + plotH}" stroke="var(--success-color)" stroke-width="1" stroke-dasharray="3 3" opacity="0.65"/>`,
+          `<line x1="${rx}" y1="${padT}" x2="${rx}" y2="${padT + plotH}" stroke="var(--success-color)" stroke-width="1" stroke-dasharray="3 3" opacity="0.65" vector-effect="non-scaling-stroke"/>`,
       )
       .join('');
 
@@ -593,16 +613,20 @@ export function createDashboardController(transport: DashboardTransport) {
 
     return `
       <div class="timeline-box" aria-label="${t(loc, 'quotaHistoryLabel')}">
-        <svg class="timeline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-          <line x1="${padL}" y1="${yOf(100).toFixed(1)}" x2="${W - padR}" y2="${yOf(100).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3"/>
-          <line x1="${padL}" y1="${yOf(50).toFixed(1)}" x2="${W - padR}" y2="${yOf(50).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3"/>
-          <line x1="${padL}" y1="${yOf(0).toFixed(1)}" x2="${W - padR}" y2="${yOf(0).toFixed(1)}" stroke="var(--border-subtle)"/>
-          <text x="2" y="${(yOf(100) + 4).toFixed(1)}" font-size="9.5" fill="var(--text-muted)">100%</text>
-          <text x="8" y="${(yOf(50) + 4).toFixed(1)}" font-size="9.5" fill="var(--text-muted)">50%</text>
-          <text x="14" y="${(yOf(0) + 2).toFixed(1)}" font-size="9.5" fill="var(--text-muted)">0%</text>
-          ${resetLines}
-          ${pathsHtml}
-        </svg>
+        <div class="timeline-plot-row">
+          <div class="timeline-yaxis" aria-hidden="true">
+            <span>100%</span>
+            <span>50%</span>
+            <span>0%</span>
+          </div>
+          <svg class="timeline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+            <line x1="${padL}" y1="${yOf(100).toFixed(1)}" x2="${W - padR}" y2="${yOf(100).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
+            <line x1="${padL}" y1="${yOf(50).toFixed(1)}" x2="${W - padR}" y2="${yOf(50).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
+            <line x1="${padL}" y1="${yOf(0).toFixed(1)}" x2="${W - padR}" y2="${yOf(0).toFixed(1)}" stroke="var(--border-subtle)" vector-effect="non-scaling-stroke"/>
+            ${resetLines}
+            ${pathsHtml}
+          </svg>
+        </div>
         <div class="timeline-legend">
           <div class="timeline-legend-left">${legendItems}</div>
           <span>${fmtShortDateTime(minT)} → ${fmtShortDateTime(maxT)}</span>
@@ -646,7 +670,7 @@ export function createDashboardController(transport: DashboardTransport) {
     return `
       <div class="delta-row">
         <div class="delta-main">
-          <span>${esc(delta.groupLabel)}</span>
+          <span class="delta-label">${esc(delta.groupLabel)}</span>
           <span class="delta-value">${esc(deltaText)} ${partialBadge} ${segBtn}</span>
         </div>
         ${segList}
@@ -911,11 +935,12 @@ export function createDashboardController(transport: DashboardTransport) {
         : '';
     const winTag = selectedDay ? `${windowShortName(est.windowKind, loc)} / ${selectedDay.dateKey.slice(5)}` : windowShortName(est.windowKind, loc);
     const unbenchTip = est.unbenchmarkedModels.length > 0 ? ` / ${est.unbenchmarkedModels.join(', ')}` : '';
-    const estSub1 = `${primaryWin === 'weekly' ? '5h' : t(loc, 'winWeekly')} ${fmtEstimatePct(secondaryEst, loc)} / ${planDisplayName(est.planKey)}`;
+    const secondaryLabel = primaryWin === 'weekly' ? t(loc, 'win5h') : t(loc, 'winWeekly');
+    const secondaryVal = fmtEstimatePct(secondaryEst, loc);
     const activeCalFactor = est.windowKind === 'weekly' ? (payload.calibration?.factorWeekly ?? 1) : (payload.calibration?.factor5h ?? 1);
     const calSuffix =
       payload.calibration && Math.abs(activeCalFactor - 1) >= 0.02
-        ? ` / ${t(loc, 'calibrationShort')} ×${activeCalFactor.toFixed(2)}`
+        ? ` · ${t(loc, 'calibrationShort')} ×${activeCalFactor.toFixed(2)}`
         : '';
     const estSub2 =
       est.unbenchmarkedModels.length > 0
@@ -933,7 +958,7 @@ export function createDashboardController(transport: DashboardTransport) {
     const wow = !selectedDay ? payload.weekComparison : undefined;
     const wowLine =
       wow && wow.deltaPercent !== null
-        ? `<span class="kpi-sub-line">${esc(t(loc, 'wowLabel'))} <span class="wow-badge ${wow.deltaPercent > 5 ? 'up' : wow.deltaPercent < -5 ? 'down' : 'flat'}">${wow.deltaPercent > 0 ? `+${wow.deltaPercent}%` : `${wow.deltaPercent}%`}</span> (${fmtTokens(wow.prevTokens, loc)})</span>`
+        ? `<span class="kpi-sub-line">${esc(t(loc, 'wowLabel'))} <span class="wow-badge ${wow.deltaPercent > 5 ? 'up' : wow.deltaPercent < -5 ? 'down' : 'flat'}">${wow.deltaPercent > 0 ? `↑ +${wow.deltaPercent}%` : wow.deltaPercent < 0 ? `↓ ${wow.deltaPercent}%` : '0%'}</span> (${fmtTokens(wow.prevTokens, loc)})</span>`
         : '';
 
     const spark = localUsage.sparkline ?? [];
@@ -941,14 +966,11 @@ export function createDashboardController(transport: DashboardTransport) {
       <section class="kpi-grid" aria-label="${esc(t(loc, 'kpiLocalEst'))}">
         <article class="kpi-card">
           <div class="kpi-top">
-            <span class="kpi-title"><span>${esc(t(loc, 'kpiLocalEst'))} (${esc(winTag)})</span>${estTag}</span>
-            <span class="kpi-icon-badge" aria-hidden="true">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v4l2.5 1.5"/><circle cx="8" cy="8" r="6"/></svg>
-            </span>
+            <span class="kpi-title"><span>${esc(t(loc, 'kpiLocalEst'))} · ${esc(winTag)}</span>${estTag}</span>
           </div>
-          <div class="kpi-hero">${esc(estValueLabel)}</div>
+          <div class="kpi-hero">${renderHeroMetric(estValueLabel)}</div>
           <div class="kpi-sub-stack">
-            <span class="kpi-sub-line">${esc(estSub1)}</span>
+            <span class="kpi-dual-pill">${esc(secondaryLabel)} <strong>${esc(secondaryVal)}</strong> · ${esc(planDisplayName(est.planKey))}</span>
             <span class="kpi-sub-line" title="${esc(est.basisNote + unbenchTip)}">${esc(estSub2)}</span>
           </div>
           ${renderSparkline(spark, (p) => p.estPercent, 'est')}
@@ -957,13 +979,10 @@ export function createDashboardController(transport: DashboardTransport) {
         <article class="kpi-card">
           <div class="kpi-top">
             <span class="kpi-title">${esc(t(loc, 'kpiTotalTokens'))}${selectedDay ? ` (${esc(selectedDay.dateKey.slice(5))})` : ''}</span>
-            <span class="kpi-icon-badge" aria-hidden="true">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5 8 2l6 3.5L8 9 2 5.5Z"/><path d="m2 8.5 6 3.5 6-3.5"/><path d="m2 11.5 6 3 6-3"/></svg>
-            </span>
           </div>
-          <div class="kpi-hero">${esc(totalTokensLabel)}</div>
+          <div class="kpi-hero">${renderHeroMetric(totalTokensLabel)}</div>
           <div class="kpi-sub-stack">
-            <span class="kpi-sub-line">${fmtTokens(activeInput, loc)} ${t(loc, 'nonCachedInput')} / ${fmtTokens(activeOutput, loc)} ${t(loc, 'outputShort')}</span>
+            <span class="kpi-sub-line">${fmtTokens(activeInput, loc)} ${t(loc, 'nonCachedInput')} · ${fmtTokens(activeOutput, loc)} ${t(loc, 'outputShort')}</span>
             <span class="kpi-sub-line">${cacheRate ? `${t(loc, 'cacheHit')} <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache, loc)})` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
             ${wowLine}
           </div>
@@ -973,11 +992,8 @@ export function createDashboardController(transport: DashboardTransport) {
         <article class="kpi-card">
           <div class="kpi-top">
             <span class="kpi-title">${esc(t(loc, 'kpiApiUsd'))}</span>
-            <span class="kpi-icon-badge" aria-hidden="true">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="11" height="9" rx="1.8"/><path d="M5.5 7h5M5.5 9.5h3"/></svg>
-            </span>
           </div>
-          <div class="kpi-hero">${esc(fmtUsd(activeUsd, activeUsdStatus, loc))}</div>
+          <div class="kpi-hero">${renderHeroMetric(fmtUsd(activeUsd, activeUsdStatus, loc))}</div>
           <div class="kpi-sub-stack">
             <span class="kpi-sub-line">${avgUsdPerReq !== null ? `${t(loc, 'avgPerReq')} $${avgUsdPerReq.toFixed(3)}` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
             <span class="kpi-sub-line">${t(loc, 'pricedPrefix')} ${pricedReqCount} / ${activeRequests} ${t(loc, 'requestsUnit')}</span>
@@ -995,15 +1011,17 @@ export function createDashboardController(transport: DashboardTransport) {
     const outPct = activeTotal > 0 ? Math.max(0, 100 - inPct - cachePct) : 0;
     const compBarHtml =
       localUsage.status === 'ok' && activeTotal > 0
-        ? `<div class="comp-bar" aria-label="${t(loc, 'tokenComposition')}">
-            <div class="comp-seg-input" style="width:${((activeInput / activeTotal) * 100).toFixed(1)}%"></div>
-            <div class="comp-seg-cache" style="width:${((activeCache / activeTotal) * 100).toFixed(1)}%"></div>
-            <div class="comp-seg-output" style="width:${((activeOutput / activeTotal) * 100).toFixed(1)}%"></div>
-          </div>
-          <div class="legend-row">
-            <span class="legend-item"><i class="dot" style="background:var(--bar-input)"></i>${t(loc, 'tokenInput')} ${fmtTokens(activeInput, loc)} (${inPct}%)</span>
-            <span class="legend-item"><i class="dot" style="background:var(--bar-cache)"></i>${t(loc, 'tokenCache')} ${fmtTokens(activeCache, loc)} (${cachePct}%)</span>
-            <span class="legend-item"><i class="dot" style="background:var(--bar-output)"></i>${t(loc, 'tokenOutput')} ${fmtTokens(activeOutput, loc)} (${outPct}%)</span>
+        ? `<div class="comp-block">
+            <div class="comp-bar" aria-label="${t(loc, 'tokenComposition')}">
+              <div class="comp-seg-input" style="width:${((activeInput / activeTotal) * 100).toFixed(1)}%"></div>
+              <div class="comp-seg-cache" style="width:${((activeCache / activeTotal) * 100).toFixed(1)}%"></div>
+              <div class="comp-seg-output" style="width:${((activeOutput / activeTotal) * 100).toFixed(1)}%"></div>
+            </div>
+            <div class="legend-row">
+              <span class="legend-item"><i class="dot" style="background:var(--bar-input)"></i>${t(loc, 'tokenInput')} ${fmtTokens(activeInput, loc)} (${inPct}%)</span>
+              <span class="legend-item"><i class="dot" style="background:var(--bar-cache)"></i>${t(loc, 'tokenCache')} ${fmtTokens(activeCache, loc)} (${cachePct}%)</span>
+              <span class="legend-item"><i class="dot" style="background:var(--bar-output)"></i>${t(loc, 'tokenOutput')} ${fmtTokens(activeOutput, loc)} (${outPct}%)</span>
+            </div>
           </div>`
         : `<div class="empty-note">${t(loc, 'noLocalTokens')}</div>`;
 
@@ -1022,15 +1040,17 @@ export function createDashboardController(transport: DashboardTransport) {
               .map((m) => {
                 const maxTok = Math.max(1, localUsage.models[0].totalTokens);
                 const pctW = Math.max(3, Math.round((m.totalTokens / maxTok) * 100));
-                const usdPart =
+                const usdText =
                   m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null
-                    ? ` / ${fmtUsd(m.apiEquivalentUsd, 'ok', loc).replace(/^≈\s*/, '')}`
-                    : ` / ${t(loc, 'unpriced')}`;
+                    ? fmtUsd(m.apiEquivalentUsd, 'ok', loc).replace(/^≈\s*/, '')
+                    : t(loc, 'unpriced');
                 return `
                   <div class="model-bar-item">
-                    <div class="model-bar-top">
-                      <span class="model-bar-name" title="${esc(m.model)}">${esc(m.model)}</span>
-                      <span class="model-bar-meta">${fmtTokens(m.totalTokens, loc)} (${fmtSharePct(m.totalTokens)} / ${t(loc, 'requestCount', { count: m.requestCount })})${esc(usdPart)}</span>
+                    <div class="model-bar-top" title="${esc(m.model)} · ${esc(t(loc, 'requestCount', { count: m.requestCount }))}">
+                      <span class="model-bar-name">${esc(m.model)}</span>
+                      <span class="model-bar-tok">${fmtTokens(m.totalTokens, loc)}</span>
+                      <span class="model-bar-share">${fmtSharePct(m.totalTokens)}</span>
+                      <span class="model-bar-usd">${esc(usdText)}</span>
                     </div>
                     <div class="model-bar-track"><div class="model-bar-fill" style="width:${pctW}%"></div></div>
                   </div>
@@ -1111,9 +1131,43 @@ export function createDashboardController(transport: DashboardTransport) {
         : `<div class="empty-note">${t(loc, 'noConversations')}</div>`;
 
     const burns = payload.quotaBurns ?? {};
+    const rollingWeekly = payload.weekComparison?.estimateWeekly ?? localUsage.estimateWeekly;
+    const renderWeeklyEstimateCard = (): string => {
+      if (!rollingWeekly || rollingWeekly.status === 'unavailable' || rollingWeekly.minPercent === null || rollingWeekly.maxPercent === null) {
+        return '';
+      }
+      const usedMid = Math.max(0, (rollingWeekly.minPercent + rollingWeekly.maxPercent) / 2);
+      const remPct = Math.max(0, Math.min(100, Number((100 - usedMid).toFixed(1))));
+      const remTone = toneClass(remPct);
+      const barTone = remTone || 'accent';
+      const usedText = fmtEstimatePct(rollingWeekly, loc);
+      const planLabel = planDisplayName(rollingWeekly.planKey);
+      return `
+        <article class="quota-row-card is-weekly-card" aria-label="${esc(t(loc, 'quotaWeeklyCardTitle'))}">
+          <div class="quota-card-top">
+            <div class="quota-group-name">
+              <span>${esc(t(loc, 'quotaWeeklyCardTitle'))}</span>
+              <span class="badge-soft badge-accent">${esc(t(loc, 'quotaWeeklyRollingTag'))}</span>
+            </div>
+            <div class="quota-pct-display ${remTone}">
+              <span class="quota-pct-prefix">≈</span><span class="quota-pct-num">${esc(remPct.toFixed(1))}</span><span class="quota-pct-unit">%</span>
+            </div>
+          </div>
+          <div class="quota-bar-track" role="progressbar" aria-label="${esc(t(loc, 'quotaWeeklyCardTitle'))} ${remPct.toFixed(1)}%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(remPct)}">
+            <div class="quota-bar-fill ${barTone}" style="width:${remPct.toFixed(1)}%"></div>
+          </div>
+          <div class="quota-card-meta">
+            <span>${esc(t(loc, 'quotaWeeklyUsedPrefix'))} ${esc(usedText)} · ${esc(planLabel)}</span>
+            <span>${esc(t(loc, 'quotaWeeklyLeftSuffix'))}</span>
+          </div>
+          <div class="quota-weekly-note">${esc(t(loc, 'quotaWeeklyNote'))}</div>
+        </article>
+      `;
+    };
+    const weeklyCardHtml = renderWeeklyEstimateCard();
     const quotaCardsHtml =
-      quota.groups.length > 0
-        ? `<div class="quota-list">${quota.groups.map((g) => renderQuotaCard(g, generatedAtMs, loc, burns[g.key])).join('')}</div>`
+      quota.groups.length > 0 || weeklyCardHtml
+        ? `<div class="quota-list">${quota.groups.map((g) => renderQuotaCard(g, generatedAtMs, loc, burns[g.key])).join('')}${weeklyCardHtml}</div>`
         : `<div class="empty-note">${t(loc, 'noLiveQuota')}</div>`;
 
     const timelineHtml = renderQuotaTimeline(payload.quotaTimeline ?? [], loc);
@@ -1152,8 +1206,12 @@ export function createDashboardController(transport: DashboardTransport) {
     const cal5hReady = Boolean(cal && cal.segmentCount >= 2 && cal.observedPp >= 30);
     const calWeeklyReady = Boolean(cal && (cal.weeklySegmentCount ?? 0) >= 1 && (cal.observedWeeklyPp ?? 0) >= 15);
     const calReady = cal5hReady || calWeeklyReady;
+    const calAccSuffix =
+      calReady && cal && cal.medianRelErrorPct !== null && cal.medianRelErrorPct !== undefined
+        ? ` · ${t(loc, 'calAccuracyPrefix')} ±${cal.medianRelErrorPct}%`
+        : '';
     const calText = calReady && cal
-      ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount}/${cal.observedPp}pp)${calWeeklyReady ? ` / ${t(loc, 'weeklyShort')} ×${(cal.factorWeekly ?? 1).toFixed(3)}` : ''}`
+      ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount}/${cal.observedPp}pp)${calWeeklyReady ? ` · ${t(loc, 'weeklyShort')} ×${(cal.factorWeekly ?? 1).toFixed(3)}` : ''}${calAccSuffix}`
       : t(loc, 'collectingCalibration', { segments: cal?.segmentCount ?? 0, points: cal?.observedPp ?? 0 });
     const calRecords = cal?.records ?? [];
     const calDetailsTableHtml =
@@ -1166,6 +1224,7 @@ export function createDashboardController(transport: DashboardTransport) {
                       <th>${esc(t(loc, 'liveQuotaTitle'))}</th>
                       <th>${esc(t(loc, 'colWindow'))}</th>
                       <th>${esc(t(loc, 'colPredicted'))}</th>
+                      <th>${esc(t(loc, 'colCalibrated'))}</th>
                       <th>${esc(t(loc, 'colObserved'))}</th>
                       <th>${esc(t(loc, 'colRatio'))}</th>
                     </tr>
@@ -1177,6 +1236,7 @@ export function createDashboardController(transport: DashboardTransport) {
                           <td>${esc(r.groupLabel)}</td>
                           <td>${r.windowKind === 'weekly' ? t(loc, 'winWeekly') : '5h'}</td>
                           <td>${r.predictedPp.toFixed(1)} pp</td>
+                          <td>${r.calibratedPp !== undefined ? `${r.calibratedPp.toFixed(1)} pp` : '—'}</td>
                           <td>${r.observedPp.toFixed(1)} pp</td>
                           <td>×${r.ratio.toFixed(2)}</td>
                         </tr>`,
@@ -1210,7 +1270,6 @@ export function createDashboardController(transport: DashboardTransport) {
     if (state.activeTab === 'overview') {
       bodyHtml = `
         ${kpiGridHtml}
-        ${heatmapHtml}
         <div class="split-grid">
           <section class="section-card" aria-label="${esc(t(loc, 'liveQuotaTitle'))}">
             <div class="card-head">
@@ -1229,6 +1288,7 @@ export function createDashboardController(transport: DashboardTransport) {
             ${renderDailyChart(localUsage.dailyBuckets, loc)}
           </section>
         </div>
+        ${heatmapHtml}
       `;
     } else if (state.activeTab === 'details') {
       bodyHtml = `

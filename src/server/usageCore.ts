@@ -23,7 +23,7 @@ import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
 import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.3.1';
+export const PLUGIN_VERSION = '2.4.0';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
 const DAY_MS = 86_400_000;
 
@@ -305,6 +305,7 @@ export class UsageCore {
       modelDial.entries,
       nowMs,
       preferences.calibrationResetAtMs ?? 0,
+      preferences.customModelRates,
     );
 
     const lowThreshold = preferences.lowQuotaThreshold ?? 20;
@@ -334,9 +335,10 @@ export class UsageCore {
       cal.factorWeekly,
       cal.byPool,
       preferences.customModelRates,
+      cal.byModel,
     );
 
-    const compareKey = `${accountHash}::${JSON.stringify(preferences.customModelRates ?? {})}`;
+    const compareKey = `${accountHash}::${effectivePlanKey}::${cal.factorWeekly}::${JSON.stringify(cal.byModel)}::${JSON.stringify(preferences.customModelRates ?? {})}`;
     let weekComparison: PeriodComparison | undefined;
     if (localUsage.status !== 'unavailable') {
       if (this.weekCompareCache && this.weekCompareCache.key === compareKey && nowMs - this.weekCompareCache.computedAtMs < 60_000) {
@@ -354,6 +356,7 @@ export class UsageCore {
           cal.factorWeekly,
           cal.byPool,
           preferences.customModelRates,
+          cal.byModel,
         );
         const prevWeek = this.localUsage.summarizeRange(
           'custom',
@@ -367,6 +370,7 @@ export class UsageCore {
           cal.factorWeekly,
           cal.byPool,
           preferences.customModelRates,
+          cal.byModel,
         );
         const deltaPercent =
           prevWeek.totalTokens > 0
@@ -382,6 +386,7 @@ export class UsageCore {
           prevUsd: prevWeek.apiEquivalentUsd,
           currentRequests: curWeek.totalRequests,
           prevRequests: prevWeek.totalRequests,
+          estimateWeekly: curWeek.estimateWeekly,
         };
         this.weekCompareCache = { computedAtMs: nowMs, key: compareKey, data: weekComparison };
       }
@@ -409,6 +414,9 @@ export class UsageCore {
         observedWeeklyPp: cal.observedWeeklyPp,
         weeklySegmentCount: cal.weeklySegmentCount,
         byPool: cal.byPool,
+        byModel: cal.byModel,
+        maePp: cal.maePp,
+        medianRelErrorPct: cal.medianRelErrorPct,
         records: cal.records,
         resetAtMs: cal.resetAtMs,
       },
@@ -489,6 +497,7 @@ export class UsageCore {
       includeAllTurns,
       cal.byPool,
       customModelRates,
+      cal.byModel,
     );
   }
 
@@ -505,6 +514,7 @@ export class UsageCore {
       cal.factorWeekly,
       cal.byPool,
       customModelRates,
+      cal.byModel,
     );
   }
 
@@ -520,6 +530,7 @@ export class UsageCore {
       entries,
       Date.now(),
       preferences.calibrationResetAtMs ?? 0,
+      preferences.customModelRates,
     );
     return {
       entries,

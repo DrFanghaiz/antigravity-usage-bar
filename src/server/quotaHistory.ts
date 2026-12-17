@@ -135,10 +135,10 @@ export class QuotaHistoryStore {
       if (g.remainingPercent === null) continue;
       const dedupKey = `${accountHash}::${g.key}`;
       const prev = this.lastRecordedSampleByKey.get(dedupKey);
-      // Avoid duplicating identical consecutive samples within 30s unless value or reset changed.
+      // Record immediately when remainingPercent or resetTime changes; throttle identical idle writes to 3m.
       if (
         prev &&
-        tsMs - prev.tsMs < 30_000 &&
+        tsMs - prev.tsMs < 3 * 60_000 &&
         prev.remainingPercent === g.remainingPercent &&
         prev.resetTimeMs === g.resetTimeMs &&
         prev.sessionSeq === this.sessionSeq

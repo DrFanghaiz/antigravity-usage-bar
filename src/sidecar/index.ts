@@ -8,7 +8,7 @@ import type { AntigravityPlanKey, InlineDisplayMode, QuotaWindowKind, RangePrese
 import { PLUGIN_VERSION, UsageCore } from '../server/usageCore.js';
 import { startCdpHost } from './cdpHost.js';
 
-const BACKGROUND_SAMPLE_MS = 5 * 60 * 1000;
+const BACKGROUND_SAMPLE_MS = 60 * 1000;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function resolveDataDir(): string {

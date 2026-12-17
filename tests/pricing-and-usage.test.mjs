@@ -706,3 +706,219 @@ test('LocalUsageReader flags context alerts for low cache hit or heavy turn burn
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('LocalUsageReader synthesizes turn 0 for special conversations without USER_INPUT steps and preserves pre-user steps', () => {
+  const root = mkdtempSync(join(tmpdir(), 'antibar-special-conv-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const convDir = join(appDir, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+
+    const t0 = Date.UTC(2026, 11, 17, 14, 0, 0);
+
+    // 1) Automated / subagent conversation with NO step_type=14
+    const dbAuto = new DatabaseSync(join(convDir, 'conv-auto.db'));
+    dbAuto.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    dbAuto.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    dbAuto.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    dbAuto.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-auto', 'conv-auto');
+    dbAuto.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(0, 15, buildStepMetadata(t0));
+    dbAuto.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+      1,
+      buildGenMetadata({ stepIdx: 0, modelName: 'Gemini 4 Neon (Medium)', input: 120_000, cache: 80_000, output: 10_000, requestId: 'auto-1' }),
+    );
+    dbAuto.close();
+
+    // 2) Conversation with a system step BEFORE the first step_type=14
+    const dbPre = new DatabaseSync(join(convDir, 'conv-pre.db'));
+    dbPre.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    dbPre.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    dbPre.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    dbPre.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-pre', 'conv-pre');
+    dbPre.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(1, 15, buildStepMetadata(t0));
+    dbPre.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(3, 14, buildStepMetadata(t0 + 2000));
+    dbPre.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(4, 15, buildStepMetadata(t0 + 3000));
+    dbPre.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+      1,
+      buildGenMetadata({ stepIdx: 1, modelName: 'Gemini 4 Neon (Medium)', input: 50_000, cache: 0, output: 5_000, requestId: 'pre-1' }),
+    );
+    dbPre.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+      2,
+      buildGenMetadata({ stepIdx: 4, modelName: 'Gemini 4 Neon (Medium)', input: 60_000, cache: 0, output: 5_000, requestId: 'pre-2' }),
+    );
+    dbPre.close();
+
+    const reader = new LocalUsageReader(appDir);
+    const autoBundle = reader.summarizeConversationBundle('conv-auto', [], FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both', 1, 1, true);
+    assert.equal(autoBundle.conversation.totalTurns, 1);
+    assert.deepEqual(autoBundle.conversation.turnStartStepIndices, [0]);
+    assert.equal(autoBundle.turns.length, 1);
+    assert.equal(autoBundle.turns[0].status, 'complete');
+    assert.equal(autoBundle.turns[0].totalTokens, 210_000);
+
+    const preBundle = reader.summarizeConversationBundle('conv-pre', [], FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both', 1, 1, true);
+    assert.equal(preBundle.turns.length, 1);
+    assert.equal(preBundle.turns[0].totalTokens, 120_000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CalibrationEngine trims trailing quantization plateaus and converges per-model Ridge factors within 3%', () => {
+  const root = mkdtempSync(join(tmpdir(), 'antibar-cal-precision-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const convDir = join(appDir, 'conversations');
+    const histDir = join(root, 'history');
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(histDir, { recursive: true });
+
+    const db = new DatabaseSync(join(convDir, 'conv-prec.db'));
+    db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    db.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-prec', 'conv-prec');
+    const insStep = db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)');
+    const insGen = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
+
+    const history = new QuotaHistoryStore(histDir, 1);
+    const email = 'precision@example.com';
+    const hash = hashAccountEmail(email);
+    const makeSnap = (tsMs, remPct, resetMs) => ({
+      status: 'ok',
+      fetchedAtMs: tsMs,
+      lastSuccessAtMs: tsMs,
+      source: 'test',
+      errorMessage: null,
+      guidance: null,
+      accountChanged: false,
+      account: {
+        accountHash: hash,
+        email,
+        name: email,
+        planName: 'Pro',
+        tierName: 'Google AI Pro',
+        availablePromptCredits: 500,
+        availableFlowCredits: 100,
+      },
+      groups: [
+        {
+          key: 'pool:gemini:std',
+          label: 'Gemini 4',
+          remainingFraction: remPct / 100,
+          remainingPercent: remPct,
+          resetTimeIso: new Date(resetMs).toISOString(),
+          resetTimeMs: resetMs,
+          models: [],
+        },
+      ],
+    });
+
+    // Ground truth: Neon truly burns 1.22x ModelDial prior; Hydrogen truly burns 0.84x ModelDial prior.
+    // On Pro 5h:
+    //   Neon: $30.03689/5h => 1M input ($3.00) = ~9.988% base => true drop = 12.185 pp
+    //   Hydrogen: ~$23.128/5h (0.77 * 30.03689) => 2M input ($3.00) = ~12.971% base => true drop = 10.896 pp
+    const baseStart = Date.UTC(2026, 11, 10, 8, 0, 0);
+    let stepSeq = 0;
+    let genSeq = 0;
+    const mixes = [
+      { neonM: 2.0, hydroM: 0.0 },
+      { neonM: 0.0, hydroM: 3.0 },
+      { neonM: 1.5, hydroM: 1.0 },
+      { neonM: 2.5, hydroM: 0.5 },
+      { neonM: 0.5, hydroM: 2.5 },
+      { neonM: 2.0, hydroM: 1.0 },
+      { neonM: 1.0, hydroM: 2.0 },
+      { neonM: 2.2, hydroM: 0.0 },
+      { neonM: 0.0, hydroM: 2.8 },
+      { neonM: 1.8, hydroM: 1.2 },
+    ];
+
+    for (let i = 0; i < mixes.length; i++) {
+      const t0 = baseStart + i * 7 * 3600_000;
+      const tDrop = t0 + 15 * 60_000;
+      const tPlateau = t0 + 45 * 60_000;
+      const resetMs = t0 + 5 * 3600_000;
+      const { neonM, hydroM } = mixes[i];
+
+      const neonBase = ((neonM * 3.0) / 30.036890951276103) * 100;
+      const hydroBase = ((hydroM * 1.5) / (30.036890951276103 * 0.77)) * 100;
+      const trueDrop = Number((neonBase * 1.22 + hydroBase * 0.84).toFixed(1));
+      const remAfter = Math.max(5, Number((100 - trueDrop).toFixed(1)));
+
+      insStep.run(stepSeq, 14, buildStepMetadata(t0 + 60_000));
+      stepSeq++;
+      if (neonM > 0) {
+        insStep.run(stepSeq, 15, buildStepMetadata(t0 + 5 * 60_000));
+        insGen.run(
+          ++genSeq,
+          buildGenMetadata({
+            stepIdx: stepSeq,
+            modelName: 'Gemini 4 Neon (High)',
+            input: Math.round(neonM * 1_000_000),
+            cache: 0,
+            output: 0,
+            requestId: `p-neon-${i}`,
+          }),
+        );
+        stepSeq++;
+      }
+      if (hydroM > 0) {
+        insStep.run(stepSeq, 15, buildStepMetadata(t0 + 8 * 60_000));
+        insGen.run(
+          ++genSeq,
+          buildGenMetadata({
+            stepIdx: stepSeq,
+            modelName: 'Gemini 4 Hydrogen (High)',
+            input: Math.round(hydroM * 1_000_000),
+            cache: 0,
+            output: 0,
+            requestId: `p-hydro-${i}`,
+          }),
+        );
+        stepSeq++;
+      }
+
+      // Add extra local burn DURING the trailing flat plateau (after tDrop, before tPlateau) — must be trimmed!
+      if (i === 0) {
+        insStep.run(stepSeq, 15, buildStepMetadata(t0 + 30 * 60_000));
+        insGen.run(
+          ++genSeq,
+          buildGenMetadata({
+            stepIdx: stepSeq,
+            modelName: 'Gemini 4 Neon (High)',
+            input: 2_000_000,
+            cache: 0,
+            output: 0,
+            requestId: 'plateau-extra-burn',
+          }),
+        );
+        stepSeq++;
+      }
+
+      history.reconcileFetch(makeSnap(t0, 100, resetMs));
+      history.reconcileFetch(makeSnap(tDrop, remAfter, resetMs));
+      // Trailing flat plateau sample at identical remainingPercent (simulating quantization wait)
+      history.reconcileFetch(makeSnap(tPlateau, remAfter, resetMs));
+    }
+    db.close();
+
+    const nowMs = baseStart + mixes.length * 7 * 3600_000 + 30 * 60_000;
+    const reader = new LocalUsageReader(appDir);
+    const cal = new CalibrationEngine();
+    const res = cal.computeForAccount(hash, 'pro', history, reader, FALLBACK_MODELDIAL_ENTRIES, nowMs, 0);
+
+    assert.equal(res.segmentCount, mixes.length);
+    const neonCal = res.byModel['gemini-4-neon']?.factor5h;
+    const hydroCal = res.byModel['gemini-4-hydrogen']?.factor5h;
+    assert.ok(neonCal !== undefined, 'expected per-model calibration for gemini-4-neon');
+    assert.ok(hydroCal !== undefined, 'expected per-model calibration for gemini-4-hydrogen');
+    const neonRelErr = Math.abs(neonCal - 1.22) / 1.22;
+    const hydroRelErr = Math.abs(hydroCal - 0.84) / 0.84;
+    assert.ok(neonRelErr <= 0.03, `expected neon error <= 3%, got ${(neonRelErr * 100).toFixed(2)}% (factor=${neonCal})`);
+    assert.ok(hydroRelErr <= 0.03, `expected hydrogen error <= 3%, got ${(hydroRelErr * 100).toFixed(2)}% (factor=${hydroCal})`);
+    assert.ok(res.medianRelErrorPct !== null && res.medianRelErrorPct <= 3.0, `expected medianRelErrorPct <= 3%, got ${res.medianRelErrorPct}%`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

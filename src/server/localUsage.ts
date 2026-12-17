@@ -22,7 +22,7 @@ import type {
   TurnUsageSummary,
   UsageRecord,
 } from '../shared/types.js';
-import { estimateQuotaUsage, type PoolCalibration } from './modelDial.js';
+import { estimateQuotaUsage, type ModelCalibration, type PoolCalibration } from './modelDial.js';
 import {
   calculateApiEquivalentUsd,
   GOOGLE_AI_STUDIO_PRICING_SOURCE,
@@ -821,6 +821,7 @@ export class LocalUsageReader {
     calibrationWeeklyFactor = 1,
     poolCalibration?: PoolCalibration,
     customRates?: Record<string, CustomModelRate>,
+    modelCalibration?: ModelCalibration,
   ): RangeUsageSummary {
     const pricingSource = `${GOOGLE_AI_STUDIO_PRICING_SOURCE} (核对 ${PRICING_VERIFIED_AT})`;
     const customRatesKey = customRates ? JSON.stringify(customRates) : '';
@@ -943,8 +944,8 @@ export class LocalUsageReader {
     const records = Array.from(dedup.values());
     const dateKeys = listLocalDatesInRange(startMs, endMs);
     const agg = aggregateRecords(records, dateKeys, customRates);
-    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
-    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
+    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration, modelCalibration);
+    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration, modelCalibration);
     const estimate = windowKind === 'weekly' ? estimateWeekly : estimate5h;
 
     if (skipExtras) {
@@ -991,8 +992,8 @@ export class LocalUsageReader {
       for (const bucket of agg.dailyBuckets) {
         const dayRecs = recordsByDay.get(bucket.dateKey) ?? [];
         const dayModels = dayRecs.length > 0 ? aggregateRecords(dayRecs, [], customRates).models : [];
-        bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0, calibration5hFactor, poolCalibration);
-        bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0, calibrationWeeklyFactor, poolCalibration);
+        bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0, calibration5hFactor, poolCalibration, modelCalibration);
+        bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0, calibrationWeeklyFactor, poolCalibration, modelCalibration);
       }
     }
 
@@ -1020,6 +1021,7 @@ export class LocalUsageReader {
         true,
         windowKind === '5h' ? calibration5hFactor : calibrationWeeklyFactor,
         poolCalibration,
+        modelCalibration,
       );
       const midPct =
         bEst.minPercent !== null && bEst.maxPercent !== null
@@ -1093,8 +1095,8 @@ export class LocalUsageReader {
           totalTokens: convAgg.totalTokens,
           apiEquivalentUsd: convAgg.apiEquivalentUsd,
           apiEquivalentStatus: convAgg.apiEquivalentStatus,
-          estimate5h: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, '5h', true, calibration5hFactor, poolCalibration),
-          estimateWeekly: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, 'weekly', true, calibrationWeeklyFactor, poolCalibration),
+          estimate5h: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, '5h', true, calibration5hFactor, poolCalibration, modelCalibration),
+          estimateWeekly: estimateQuotaUsage(convAgg.models, benchmarkEntries, planKey, 'weekly', true, calibrationWeeklyFactor, poolCalibration, modelCalibration),
           lastActivityMs: entry.lastActivityMs,
         };
       });
@@ -1141,10 +1143,11 @@ export class LocalUsageReader {
     calibrationWeeklyFactor = 1,
     poolCalibration?: PoolCalibration,
     customRates?: Record<string, CustomModelRate>,
+    modelCalibration?: ModelCalibration,
   ): ConversationUsageSummary {
     return this.summarizeConversationBundle(
       conversationId, [], benchmarkEntries, planKey, windowKind, displayMode,
-      calibration5hFactor, calibrationWeeklyFactor, false, poolCalibration, customRates,
+      calibration5hFactor, calibrationWeeklyFactor, false, poolCalibration, customRates, modelCalibration,
     ).conversation;
   }
 
@@ -1160,22 +1163,29 @@ export class LocalUsageReader {
     includeAllTurns = false,
     poolCalibration?: PoolCalibration,
     customRates?: Record<string, CustomModelRate>,
+    modelCalibration?: ModelCalibration,
   ): { conversation: ConversationUsageSummary; turns: TurnUsageSummary[] } {
     const DatabaseSync = getDatabaseSync();
     const files = DatabaseSync && VALID_CONV_ID_RE.test(conversationId)
       ? this.collectAllFilesForConversation(DatabaseSync, conversationId)
       : null;
+    const effectiveStarts =
+      files?.primary && files.primary.userStepIndices.length > 0
+        ? files.primary.userStepIndices
+        : files?.primary && (files.primary.records.length > 0 || files.children.some((c) => c.records.length > 0))
+          ? [0]
+          : [];
     const indices = includeAllTurns && turnIndices.length === 0
-      ? files?.primary?.userStepIndices.map((_, index) => index) ?? []
+      ? effectiveStarts.map((_, index) => index)
       : turnIndices;
     return {
       conversation: this.buildConversationSummary(
         conversationId, files, benchmarkEntries, planKey, windowKind, displayMode,
-        calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates,
+        calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates, modelCalibration,
       ),
       turns: this.buildTurnSummaries(
         indices, files, benchmarkEntries, planKey, windowKind, displayMode,
-        calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates,
+        calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates, modelCalibration,
       ),
     };
   }
@@ -1191,6 +1201,7 @@ export class LocalUsageReader {
     calibrationWeeklyFactor: number,
     poolCalibration?: PoolCalibration,
     customRates?: Record<string, CustomModelRate>,
+    modelCalibration?: ModelCalibration,
   ): ConversationUsageSummary {
     if (!files) {
       const u5 = unavailableEstimate(planKey, '5h', '无法读取会话数据库');
@@ -1248,16 +1259,23 @@ export class LocalUsageReader {
 
     const records = Array.from(dedup.values());
     const agg = aggregateRecords(records, [], customRates);
-    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
-    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
+    const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration, modelCalibration);
+    const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration, modelCalibration);
     const contextAlert = computeContextAlert(agg.inputTokens, agg.cacheReadTokens, agg.totalTokens, estimateWeekly, true);
+
+    const effectiveTurnStarts =
+      primary.userStepIndices.length > 0
+        ? [...primary.userStepIndices]
+        : records.length > 0
+          ? [0]
+          : [];
 
     return {
       conversationId,
       status: records.length === 0 ? 'zero' : 'ok',
       unavailableReason: null,
-      totalTurns: primary.userStepIndices.length,
-      turnStartStepIndices: [...primary.userStepIndices],
+      totalTurns: effectiveTurnStarts.length,
+      turnStartStepIndices: effectiveTurnStarts,
       requestCount: records.length,
       inputTokens: agg.inputTokens,
       cacheReadTokens: agg.cacheReadTokens,
@@ -1286,6 +1304,7 @@ export class LocalUsageReader {
     calibrationWeeklyFactor = 1,
     poolCalibration?: PoolCalibration,
     customRates?: Record<string, CustomModelRate>,
+    modelCalibration?: ModelCalibration,
   ): TurnUsageSummary[] {
     const DatabaseSync = getDatabaseSync();
     const files = DatabaseSync && VALID_CONV_ID_RE.test(conversationId)
@@ -1293,7 +1312,7 @@ export class LocalUsageReader {
       : null;
     return this.buildTurnSummaries(
       turnIndices, files, benchmarkEntries, planKey, windowKind, displayMode,
-      calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates,
+      calibration5hFactor, calibrationWeeklyFactor, poolCalibration, customRates, modelCalibration,
     );
   }
 
@@ -1308,6 +1327,7 @@ export class LocalUsageReader {
     calibrationWeeklyFactor: number,
     poolCalibration?: PoolCalibration,
     customRates?: Record<string, CustomModelRate>,
+    modelCalibration?: ModelCalibration,
   ): TurnUsageSummary[] {
     if (turnIndices.length === 0) return [];
     if (!files) {
@@ -1331,7 +1351,16 @@ export class LocalUsageReader {
     }
 
     const { primary, children } = files;
-    if (!primary || primary.userStepIndices.length === 0) {
+    const hasAnyRecords = Boolean(
+      primary && (primary.records.length > 0 || children.some((c) => c.records.length > 0)),
+    );
+    const starts =
+      primary && primary.userStepIndices.length > 0
+        ? primary.userStepIndices
+        : hasAnyRecords
+          ? [0]
+          : [];
+    if (!primary || starts.length === 0) {
       const u5 = unavailableEstimate(planKey, '5h', '无轮次记录');
       const uw = unavailableEstimate(planKey, 'weekly', '无轮次记录');
       return turnIndices.map((turnIndex) => ({
@@ -1351,7 +1380,6 @@ export class LocalUsageReader {
       }));
     }
 
-    const starts = primary.userStepIndices;
     const turnRecords = new Map<number, Map<string, UsageRecord>>();
     const subStatsByTurn = new Map<number, { tokens: number; requests: number }>();
     for (let i = 0; i < starts.length; i++) {
@@ -1359,16 +1387,30 @@ export class LocalUsageReader {
       subStatsByTurn.set(i, { tokens: 0, requests: 0 });
     }
 
-    const assignPrimaryTurn = (stepIndex: number | null): number => {
-      if (stepIndex === null) return -1;
-      for (let i = starts.length - 1; i >= 0; i--) {
-        if (stepIndex >= starts[i]) return i;
+    const turnStartTimes = starts.map((s) => primary.stepTimes.get(s) ?? 0);
+
+    const assignTurnByTimestamp = (timestampMs: number): number => {
+      for (let i = turnStartTimes.length - 1; i >= 0; i--) {
+        if (turnStartTimes[i] > 0 && timestampMs >= turnStartTimes[i]) {
+          return i;
+        }
       }
-      return -1;
+      return starts.length > 0 ? 0 : -1;
+    };
+
+    const assignPrimaryTurn = (rec: UsageRecord): number => {
+      if (rec.stepIndex !== null) {
+        for (let i = starts.length - 1; i >= 0; i--) {
+          if (rec.stepIndex >= starts[i]) return i;
+        }
+        // System/trigger step before the first explicit user_input belongs to turn 0
+        return 0;
+      }
+      return assignTurnByTimestamp(rec.timestampMs);
     };
 
     for (const rec of primary.records) {
-      const ti = assignPrimaryTurn(rec.stepIndex);
+      const ti = assignPrimaryTurn(rec);
       if (ti >= 0) {
         const map = turnRecords.get(ti)!;
         if (!map.has(rec.id)) map.set(rec.id, rec);
@@ -1376,16 +1418,9 @@ export class LocalUsageReader {
     }
 
     if (children.length > 0) {
-      const turnStartTimes = starts.map((s) => primary.stepTimes.get(s) ?? 0);
       for (const child of children) {
         for (const rec of child.records) {
-          let ti = -1;
-          for (let i = turnStartTimes.length - 1; i >= 0; i--) {
-            if (turnStartTimes[i] > 0 && rec.timestampMs >= turnStartTimes[i]) {
-              ti = i;
-              break;
-            }
-          }
+          const ti = assignTurnByTimestamp(rec.timestampMs);
           if (ti >= 0) {
             const map = turnRecords.get(ti)!;
             if (!map.has(rec.id)) {
@@ -1427,8 +1462,8 @@ export class LocalUsageReader {
       const records = Array.from(recMap.values());
       const agg = aggregateRecords(records, [], customRates);
       const sub = subStatsByTurn.get(turnIndex) ?? { tokens: 0, requests: 0 };
-      const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration);
-      const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration);
+      const estimate5h = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, '5h', records.length > 0, calibration5hFactor, poolCalibration, modelCalibration);
+      const estimateWeekly = estimateQuotaUsage(agg.models, benchmarkEntries, planKey, 'weekly', records.length > 0, calibrationWeeklyFactor, poolCalibration, modelCalibration);
       const contextAlert = computeContextAlert(agg.inputTokens, agg.cacheReadTokens, agg.totalTokens, estimateWeekly, false);
       return {
         turnIndex,

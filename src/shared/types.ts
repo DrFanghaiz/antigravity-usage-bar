@@ -27,6 +27,7 @@ export interface PeriodComparison {
   prevUsd: number | null;
   currentRequests: number;
   prevRequests: number;
+  estimateWeekly?: QuotaEstimateResult;
 }
 
 export interface QuotaModelItem {
@@ -315,6 +316,12 @@ export interface QuotaTimelineSeries {
   points: QuotaTimelinePoint[];
 }
 
+export interface ModelCalibrationFactor {
+  factor5h: number;
+  factorWeekly: number;
+  observedPp: number;
+}
+
 export interface CalibrationSampleRecord {
   groupKey: string;
   groupLabel: string;
@@ -323,6 +330,7 @@ export interface CalibrationSampleRecord {
   endMs: number;
   observedPp: number;
   predictedPp: number;
+  calibratedPp?: number;
   ratio: number;
 }
 
@@ -382,6 +390,9 @@ export interface UsageDashboardPayload {
     observedWeeklyPp?: number;
     weeklySegmentCount?: number;
     byPool?: Record<string, { factor5h: number; factorWeekly: number; observedPp: number; segmentCount: number }>;
+    byModel?: Record<string, ModelCalibrationFactor>;
+    maePp?: number | null;
+    medianRelErrorPct?: number | null;
     records?: CalibrationSampleRecord[];
     resetAtMs?: number;
   };
