@@ -49,19 +49,23 @@ const KNOWN_MODEL_ENUMS = new Map<number, string>([
   [1320, 'Gemini 3.8 Flash'],
   [1401, 'Claude Opus 5.5 (Medium)'],
   [1402, 'Claude Opus 5.5 (High)'],
+  [1404, 'Claude Sonnet 5.5 (Medium)'],
   [1417, 'Gemini 4 Argon (High)'],
   [1418, 'Gemini 4 Argon (Medium)'],
   [1419, 'Gemini 4 Argon (Low)'],
   [1427, 'Gemini 4 Carbon (High)'],
   [1437, 'Gemini 4 Carbon (Medium)'],
+  [1438, 'Gemini 4 Carbon (Low)'],
   [1525, 'Gemini 4 Hydrogen (High)'],
   [1526, 'Gemini 4 Hydrogen (Medium)'],
   [1528, 'Gemini 4 Hydrogen (XHigh)'],
   [1530, 'Gemini 4 Hydrogen (High)'],
   [1532, 'Gemini 4 Neon (High)'],
   [1533, 'Gemini 4 Neon (Medium)'],
+  [1534, 'Gemini 4 Neon (Low)'],
   [1535, 'Gemini 4 Neon (XHigh)'],
   [1537, 'Orchestrator (Neon)'],
+  [1559, 'Gemini Helium (XHigh)'],
   [1668, 'Orchestrator (Argon)'],
   [1669, 'Gemini 4 Hydrogen (Orchestrator)'],
 ]);
@@ -215,12 +219,20 @@ export function collectRangeRecords(
   return [...dedup.values()];
 }
 
+function canonicalModelDisplayKey(label: string): string {
+  return String(label || '')
+    .trim()
+    .replace(/^Gemini\s+4\s+(Carbon|Argon|Neon|Hydrogen|Helium)\b/i, 'Gemini $1')
+    .toLowerCase();
+}
+
 export function aggregateRecords(
   records: UsageRecord[],
   dateKeys: string[] = [],
   customRates?: Record<string, CustomModelRate>,
 ): AggregatedUsage {
   const modelMap = new Map<string, ModelUsageSummary>();
+  const modelLatestTs = new Map<string, number>();
   const dayMap = new Map<string, DailyUsageBucket>();
   for (const dateKey of dateKeys) {
     dayMap.set(dateKey, {
@@ -260,7 +272,8 @@ export function aggregateRecords(
       customRates,
     );
 
-    let mEntry = modelMap.get(rec.model);
+    const modelKey = canonicalModelDisplayKey(rec.model);
+    let mEntry = modelMap.get(modelKey);
     if (!mEntry) {
       mEntry = {
         model: rec.model,
@@ -275,7 +288,11 @@ export function aggregateRecords(
         pricingStatus: eq ? 'priced' : 'unpriced',
         pricingSource: eq ? eq.source : null,
       };
-      modelMap.set(rec.model, mEntry);
+      modelMap.set(modelKey, mEntry);
+      modelLatestTs.set(modelKey, rec.timestampMs);
+    } else if (rec.timestampMs > (modelLatestTs.get(modelKey) ?? -Infinity)) {
+      mEntry.model = rec.model;
+      modelLatestTs.set(modelKey, rec.timestampMs);
     }
 
     mEntry.requestCount += 1;

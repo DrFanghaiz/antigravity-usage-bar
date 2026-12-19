@@ -79,7 +79,9 @@ function buildGroupLabel(models: QuotaModelItem[]): string {
   }
   if (baseNames.length === 0) return '未命名模型组';
   if (baseNames.length <= 2) return baseNames.join(' / ');
-  const hasGemini4 = baseNames.some((n) => /^Gemini 4\b/i.test(n));
+  const hasGemini4 = baseNames.some((n) =>
+    /^Gemini\s+(?:4\b|(?:Carbon|Argon|Neon|Hydrogen|Helium)\b)/i.test(n),
+  );
   const hasOrch = baseNames.some((n) => /\bOrchestrator\b/i.test(n));
   if (hasGemini4 && hasOrch) return 'Gemini 4 / Orchestrator';
   if (hasGemini4) return 'Gemini 4 系列';

@@ -7,8 +7,8 @@ import test from 'node:test';
 import { CalibrationEngine } from '../.test-dist/server/calibration.js';
 import { hashAccountEmail } from '../.test-dist/server/quotaClient.js';
 import { QuotaHistoryStore } from '../.test-dist/server/quotaHistory.js';
-import { calculateApiEquivalentUsd } from '../.test-dist/server/pricing.js';
-import { LocalUsageReader } from '../.test-dist/server/localUsage.js';
+import { calculateApiEquivalentUsd, normalizeModelKey } from '../.test-dist/server/pricing.js';
+import { LocalUsageReader, aggregateRecords } from '../.test-dist/server/localUsage.js';
 import {
   estimateQuotaUsage,
   FALLBACK_MODELDIAL_ENTRIES,
@@ -80,7 +80,17 @@ test('calculateApiEquivalentUsd prices verified Gemini models and maps Orchestra
   assert.ok(orchNeon);
   assert.equal(Number(orchNeon.usd.toFixed(4)), 4.5);
 
-  const unknownPartner = calculateApiEquivalentUsd('Claude Opus 5.5 (High)', 100_000, 0, 10_000);
+  const claudeOpus55 = calculateApiEquivalentUsd('Claude Opus 5.5 (High)', 1_000_000, 500_000, 100_000);
+  assert.ok(claudeOpus55);
+  // 1M * 4 + 0.5M * 0.2 + 0.1M * 20 = 4 + 0.1 + 2 = 6.10
+  assert.equal(Number(claudeOpus55.usd.toFixed(4)), 6.1);
+
+  const claudeSonnet55 = calculateApiEquivalentUsd('Claude Sonnet 5.5 (Medium)', 1_000_000, 1_000_000, 100_000);
+  assert.ok(claudeSonnet55);
+  // 1M * 2 + 1M * 0.1 + 0.1M * 10 = 2 + 0.1 + 1 = 3.10
+  assert.equal(Number(claudeSonnet55.usd.toFixed(4)), 3.1);
+
+  const unknownPartner = calculateApiEquivalentUsd('Partner Mystery 9 (High)', 100_000, 0, 10_000);
   assert.equal(unknownPartner, null);
 });
 
@@ -176,7 +186,7 @@ test('estimateQuotaUsage computes direct dual-scale, indirect Google pool, and m
     true,
   );
   assert.equal(heavyCarbon.status, 'ok');
-  assert.equal(heavyCarbon.isIndirect, true);
+  assert.equal(heavyCarbon.isIndirect, false);
   assert.ok((heavyCarbon.maxPercent ?? 0) >= 29 && (heavyCarbon.maxPercent ?? 0) <= 31);
 
   // 2c) High-cache-hit Neon session (97.7% cache) uses compute cost (API USD) instead of raw token count
@@ -658,9 +668,9 @@ test('calculateApiEquivalentUsd prices Claude 4.6 models and supports custom rat
   assert.equal(Number(claudeOpus.usd.toFixed(4)), 7.5);
 
   // Unpriced codename returns null by default, and uses customRates when provided
-  assert.equal(calculateApiEquivalentUsd('Claude Opus 5.5 (High)', 1_000_000, 0, 100_000), null);
-  const overridden = calculateApiEquivalentUsd('Claude Opus 5.5 (High)', 1_000_000, 500_000, 100_000, {
-    'Claude Opus 5.5 (High)': {
+  assert.equal(calculateApiEquivalentUsd('Partner Mystery 9 (High)', 1_000_000, 0, 100_000), null);
+  const overridden = calculateApiEquivalentUsd('Partner Mystery 9 (High)', 1_000_000, 500_000, 100_000, {
+    'Partner Mystery 9 (High)': {
       inputPerMillionUsd: 6,
       cacheReadPerMillionUsd: 0.6,
       outputPerMillionUsd: 30,
@@ -817,21 +827,21 @@ test('CalibrationEngine trims trailing quantization plateaus and converges per-m
     // Ground truth: Neon truly burns 1.22x ModelDial prior; Hydrogen truly burns 0.84x ModelDial prior.
     // On Pro 5h:
     //   Neon: $30.03689/5h => 1M input ($3.00) = ~9.988% base => true drop = 12.185 pp
-    //   Hydrogen: ~$23.128/5h (0.77 * 30.03689) => 2M input ($3.00) = ~12.971% base => true drop = 10.896 pp
+    //   Hydrogen: $30.03689/5h (direct 2026-12-08 ModelDial cap) => 2M input ($3.00) = ~9.988% base
     const baseStart = Date.UTC(2026, 11, 10, 8, 0, 0);
     let stepSeq = 0;
     let genSeq = 0;
     const mixes = [
       { neonM: 2.0, hydroM: 0.0 },
-      { neonM: 0.0, hydroM: 3.0 },
-      { neonM: 1.5, hydroM: 1.0 },
-      { neonM: 2.5, hydroM: 0.5 },
-      { neonM: 0.5, hydroM: 2.5 },
-      { neonM: 2.0, hydroM: 1.0 },
-      { neonM: 1.0, hydroM: 2.0 },
+      { neonM: 0.0, hydroM: 4.0 },
+      { neonM: 1.5, hydroM: 1.3 },
+      { neonM: 2.5, hydroM: 0.7 },
+      { neonM: 0.5, hydroM: 3.3 },
+      { neonM: 2.0, hydroM: 1.3 },
+      { neonM: 1.0, hydroM: 2.6 },
       { neonM: 2.2, hydroM: 0.0 },
-      { neonM: 0.0, hydroM: 2.8 },
-      { neonM: 1.8, hydroM: 1.2 },
+      { neonM: 0.0, hydroM: 3.6 },
+      { neonM: 1.8, hydroM: 1.6 },
     ];
 
     for (let i = 0; i < mixes.length; i++) {
@@ -842,7 +852,7 @@ test('CalibrationEngine trims trailing quantization plateaus and converges per-m
       const { neonM, hydroM } = mixes[i];
 
       const neonBase = ((neonM * 3.0) / 30.036890951276103) * 100;
-      const hydroBase = ((hydroM * 1.5) / (30.036890951276103 * 0.77)) * 100;
+      const hydroBase = ((hydroM * 1.5) / 30.036890951276103) * 100;
       const trueDrop = Number((neonBase * 1.22 + hydroBase * 0.84).toFixed(1));
       const remAfter = Math.max(5, Number((100 - trueDrop).toFixed(1)));
 
@@ -918,6 +928,180 @@ test('CalibrationEngine trims trailing quantization plateaus and converges per-m
     assert.ok(neonRelErr <= 0.03, `expected neon error <= 3%, got ${(neonRelErr * 100).toFixed(2)}% (factor=${neonCal})`);
     assert.ok(hydroRelErr <= 0.03, `expected hydrogen error <= 3%, got ${(hydroRelErr * 100).toFixed(2)}% (factor=${hydroCal})`);
     assert.ok(res.medianRelErrorPct !== null && res.medianRelErrorPct <= 3.0, `expected medianRelErrorPct <= 3%, got ${res.medianRelErrorPct}%`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('normalizeModelKey, pricing, ModelDial, and LocalUsageReader handle versionless Gemini 4 labels, variant slugs, and Helium', () => {
+  assert.equal(normalizeModelKey('Gemini Neon (High)'), 'gemini-4-neon');
+  assert.equal(normalizeModelKey('Gemini Carbon (Medium)'), 'gemini-4-carbon');
+  assert.equal(normalizeModelKey('Gemini Argon (Low)'), 'gemini-4-argon');
+  assert.equal(normalizeModelKey('Gemini Hydrogen (High)'), 'gemini-4-hydrogen');
+  assert.equal(normalizeModelKey('Gemini Helium (XHigh)'), 'gemini-4-helium');
+  assert.equal(normalizeModelKey('Orchestrator (Helium)'), 'gemini-4-helium');
+  assert.equal(normalizeModelKey('gemini-4-hydrogen-a'), 'gemini-4-hydrogen');
+
+  const neonUsd = calculateApiEquivalentUsd('Gemini Neon (High)', 1_000_000, 0, 100_000);
+  assert.ok(neonUsd);
+  assert.equal(Number(neonUsd.usd.toFixed(4)), 4.5);
+
+  const heliumUsd = calculateApiEquivalentUsd('Gemini Helium (XHigh)', 1_000_000, 2_000_000, 100_000);
+  assert.ok(heliumUsd);
+  assert.equal(Number(heliumUsd.usd.toFixed(4)), 2.4);
+
+  const hydroVarUsd = calculateApiEquivalentUsd('gemini-4-hydrogen-a', 1_000_000, 0, 0);
+  assert.ok(hydroVarUsd);
+  assert.equal(Number(hydroVarUsd.usd.toFixed(4)), 1.5);
+
+  const neonEst = estimateQuotaUsage(
+    [{
+      model: 'Gemini Neon (High)',
+      requestCount: 1,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      totalTokens: 1_000_000,
+      cacheHitPercent: 0,
+      apiEquivalentUsd: 3.003689,
+      pricingStatus: 'priced',
+      pricingSource: 'test',
+    }],
+    FALLBACK_MODELDIAL_ENTRIES,
+    'pro',
+    '5h',
+    true,
+  );
+  assert.equal(neonEst.status, 'ok');
+  assert.equal(neonEst.isIndirect, false);
+  assert.equal(neonEst.minPercent, 10);
+
+  const heliumEst = estimateQuotaUsage(
+    [{
+      model: 'Gemini Helium (XHigh)',
+      requestCount: 1,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 100_000,
+      thinkingTokens: 0,
+      totalTokens: 1_100_000,
+      cacheHitPercent: 0,
+      apiEquivalentUsd: heliumUsd.usd,
+      pricingStatus: 'priced',
+      pricingSource: 'test',
+    }],
+    FALLBACK_MODELDIAL_ENTRIES,
+    'pro',
+    '5h',
+    true,
+  );
+  assert.equal(heliumEst.status, 'ok');
+  assert.equal(heliumEst.isIndirect, true);
+  assert.ok((heliumEst.minPercent ?? 0) > 0);
+
+  const chunk = `
+    var y = [
+      {"id":"google-pro-helium-20261219","provider":"google-antigravity","plan":"AI Pro · Antigravity","model_en":"Gemini Helium","record_status":"current","archive":false,"conflict":false,"weekly_tokens":385000000,"weekly_api_equivalent_usd":105.12,"five_hour_tokens":110000000,"five_hour_api_equivalent_usd":30.03,"source_url":"https://modeldial.com"}
+    ];
+  `;
+  const parsed = parseModelDialChunk(chunk);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].modelKey, 'gemini-4-helium');
+
+  const root = mkdtempSync(join(tmpdir(), 'antibar-alias-'));
+  try {
+    const convDir = join(root, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const t0 = Date.UTC(2026, 11, 19, 14, 0, 0);
+    const db = new DatabaseSync(join(convDir, 'conv-alias.db'));
+    db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    db.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-alias', 'conv-alias');
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(0, 14, buildStepMetadata(t0));
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(1, 15, buildStepMetadata(t0 + 1000));
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(
+      2,
+      23,
+      buildStepMetadata(t0 + 2000, {
+        modelEnum: 1559,
+        input: 100_000,
+        cache: 0,
+        output: 10_000,
+        responseId: 'helium-compact-1',
+      }),
+    );
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+      1,
+      buildGenMetadata({ stepIdx: 1, modelName: 'Gemini Neon (High)', input: 1_000_000, cache: 0, output: 0, requestId: 'neon-alias-1' }),
+    );
+    db.close();
+
+    const reader = new LocalUsageReader(root);
+    const conv = reader.summarizeConversation('conv-alias', FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both');
+    assert.equal(conv.status, 'ok');
+    assert.equal(conv.apiEquivalentStatus, 'ok');
+    assert.ok(conv.apiEquivalentUsd !== null && conv.apiEquivalentUsd > 3);
+    assert.equal(conv.estimate5h.status, 'ok');
+    assert.equal(conv.estimateWeekly.status, 'ok');
+    assert.ok(conv.models.some((m) => m.model === 'Gemini Helium (XHigh)'));
+    assert.ok(conv.models.some((m) => m.model === 'Gemini Neon (High)'));
+
+    // Verify aggregateRecords merges versioned and versionless Gemini 4 display names, keeping newest label
+    const mergedAgg = aggregateRecords([
+      {
+        id: 'm-old',
+        conversationId: 'c1',
+        stepIndex: 1,
+        timestampMs: t0,
+        model: 'Gemini 4 Neon (High)',
+        inputTokens: 100_000,
+        cacheReadTokens: 0,
+        outputTokens: 10_000,
+        thinkingTokens: 0,
+        totalTokens: 110_000,
+      },
+      {
+        id: 'm-new',
+        conversationId: 'c2',
+        stepIndex: 1,
+        timestampMs: t0 + 86_400_000,
+        model: 'Gemini Neon (High)',
+        inputTokens: 200_000,
+        cacheReadTokens: 0,
+        outputTokens: 20_000,
+        thinkingTokens: 0,
+        totalTokens: 220_000,
+      },
+    ]);
+    assert.equal(mergedAgg.models.length, 1);
+    assert.equal(mergedAgg.models[0].model, 'Gemini Neon (High)');
+    assert.equal(mergedAgg.models[0].totalTokens, 330_000);
+    assert.equal(mergedAgg.models[0].requestCount, 2);
+
+    // Verify newly observed enums 1404, 1438, 1534 decode to named models
+    const dbEnum = new DatabaseSync(join(convDir, 'conv-enums.db'));
+    dbEnum.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    dbEnum.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    dbEnum.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    dbEnum.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-enums', 'conv-enums');
+    dbEnum.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(0, 14, buildStepMetadata(t0));
+    dbEnum.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(
+      1, 23, buildStepMetadata(t0 + 1000, { modelEnum: 1404, input: 10_000, cache: 0, output: 1_000, responseId: 'e-1404' }),
+    );
+    dbEnum.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(
+      2, 23, buildStepMetadata(t0 + 2000, { modelEnum: 1438, input: 10_000, cache: 0, output: 1_000, responseId: 'e-1438' }),
+    );
+    dbEnum.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(
+      3, 23, buildStepMetadata(t0 + 3000, { modelEnum: 1534, input: 10_000, cache: 0, output: 1_000, responseId: 'e-1534' }),
+    );
+    dbEnum.close();
+    const enumConv = reader.summarizeConversation('conv-enums', FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both');
+    const enumNames = new Set(enumConv.models.map((m) => m.model));
+    assert.ok(enumNames.has('Claude Sonnet 5.5 (Medium)'));
+    assert.ok(enumNames.has('Gemini 4 Carbon (Low)'));
+    assert.ok(enumNames.has('Gemini 4 Neon (Low)'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

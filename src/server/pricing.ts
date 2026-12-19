@@ -55,6 +55,14 @@ export const PUBLIC_MODEL_RATES: ModelPriceRate[] = [
     verifiedAt: PRICING_VERIFIED_AT,
   },
   {
+    modelPrefix: 'gemini-4-helium',
+    inputPerMillionUsd: 1.5,
+    cacheReadPerMillionUsd: 0.075,
+    outputPerMillionUsd: 7.5,
+    source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
+    verifiedAt: '2026-12-19',
+  },
+  {
     modelPrefix: 'gemini-3-8-flash',
     inputPerMillionUsd: 0.75,
     cacheReadPerMillionUsd: 0.075,
@@ -69,6 +77,22 @@ export const PUBLIC_MODEL_RATES: ModelPriceRate[] = [
     outputPerMillionUsd: 12.0,
     source: GOOGLE_AI_STUDIO_PRICING_SOURCE,
     verifiedAt: PRICING_VERIFIED_AT,
+  },
+  {
+    modelPrefix: 'claude-opus-5-5',
+    inputPerMillionUsd: 4.0,
+    cacheReadPerMillionUsd: 0.2,
+    outputPerMillionUsd: 20.0,
+    source: ANTHROPIC_PRICING_SOURCE,
+    verifiedAt: '2026-12-19',
+  },
+  {
+    modelPrefix: 'claude-sonnet-5-5',
+    inputPerMillionUsd: 2.0,
+    cacheReadPerMillionUsd: 0.1,
+    outputPerMillionUsd: 10.0,
+    source: ANTHROPIC_PRICING_SOURCE,
+    verifiedAt: '2026-12-19',
   },
   {
     modelPrefix: 'claude-opus-4-6',
@@ -91,17 +115,23 @@ export const PUBLIC_MODEL_RATES: ModelPriceRate[] = [
 export function normalizeModelKey(label: string): string {
   const raw = String(label || '').trim();
   if (/orchestrator/i.test(raw)) {
+    if (/helium/i.test(raw)) return 'gemini-4-helium';
     if (/hydrogen/i.test(raw)) return 'gemini-4-hydrogen';
     if (/neon/i.test(raw)) return 'gemini-4-neon';
     if (/argon/i.test(raw)) return 'gemini-4-argon';
     if (/carbon/i.test(raw)) return 'gemini-4-carbon';
   }
-  return raw
+  const slug = raw
     .toLowerCase()
     .replace(/\([^)]*\)/g, '')
     .trim()
     .replace(/[.\s]+/g, '-')
     .replace(/-+/g, '-');
+  const codenameMatch = slug.match(/^gemini-(?:4-)?(carbon|argon|neon|hydrogen|helium)(?:-|$)/);
+  if (codenameMatch) {
+    return `gemini-4-${codenameMatch[1]}`;
+  }
+  return slug;
 }
 
 export function findPublicRate(

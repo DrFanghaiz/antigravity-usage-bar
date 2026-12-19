@@ -54,6 +54,37 @@ test('parseUserStatusResponse groups shared quota pools dynamically with stable 
   assert.equal(snap1.groups[1].key, snap2.groups[1].key);
 });
 
+test('parseUserStatusResponse recognizes versionless Gemini 4 codenames in group labels', () => {
+  const snapWithOrch = parseUserStatusResponse({
+    userStatus: {
+      email: 'vless@example.com',
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { label: 'Gemini Neon (High)', modelId: 'gemini-4-neon-high', quotaInfo: { remainingFraction: 0.5 } },
+          { label: 'Gemini Hydrogen (Medium)', modelId: 'gemini-4-hydrogen-medium', quotaInfo: { remainingFraction: 0.5 } },
+          { label: 'Gemini Helium (XHigh)', modelId: 'gemini-4-helium-xhigh', quotaInfo: { remainingFraction: 0.5 } },
+          { label: 'Orchestrator (Neon)', modelId: 'gemini-pro-orchestrator-neon', quotaInfo: { remainingFraction: 0.5 } },
+        ],
+      },
+    },
+  });
+  assert.equal(snapWithOrch.groups[0].label, 'Gemini 4 / Orchestrator');
+
+  const snapNoOrch = parseUserStatusResponse({
+    userStatus: {
+      email: 'vless@example.com',
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { label: 'Gemini Neon (High)', modelId: 'gemini-4-neon-high', quotaInfo: { remainingFraction: 0.5 } },
+          { label: 'Gemini Hydrogen (Medium)', modelId: 'gemini-4-hydrogen-medium', quotaInfo: { remainingFraction: 0.5 } },
+          { label: 'Gemini Helium (XHigh)', modelId: 'gemini-4-helium-xhigh', quotaInfo: { remainingFraction: 0.5 } },
+        ],
+      },
+    },
+  });
+  assert.equal(snapNoOrch.groups[0].label, 'Gemini 4 系列');
+});
+
 test('fetchLiveQuota returns unavailable with Settings -> Models guidance when env missing or HTTP fails', async () => {
   const missing = await fetchLiveQuota({ lsAddress: '', csrfToken: '' });
   assert.equal(missing.status, 'unavailable');

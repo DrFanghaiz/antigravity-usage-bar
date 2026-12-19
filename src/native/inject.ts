@@ -597,8 +597,10 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     }
 
     if (anchor) {
-      if (navWrap.previousElementSibling !== anchor) {
-        anchor.after(navWrap);
+      // Place Usage Bar directly before Powertools so agy-powertools' end-of-list
+      // fallback (before: null) and resolveBeforeAfterAnchor() both stay stable.
+      if (navWrap.nextElementSibling !== anchor) {
+        anchor.before(navWrap);
       }
     } else if (navWrap.parentElement !== container) {
       container.append(navWrap);
