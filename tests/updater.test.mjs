@@ -15,6 +15,7 @@ import {
   verifyBufferSha256,
 } from '../.test-dist/server/updater.js';
 import { PLUGIN_VERSION, UsageCore } from '../.test-dist/server/usageCore.js';
+import { UsageBarService } from '../.test-dist/server/index.js';
 import { isHubPage } from '../.test-dist/sidecar/cdpHost.js';
 
 test('normalizeVersion strips leading v and whitespace', () => {
@@ -23,11 +24,15 @@ test('normalizeVersion strips leading v and whitespace', () => {
   assert.equal(normalizeVersion(''), '');
 });
 
-test('compareVersions compares semantic versions accurately', () => {
+test('compareVersions compares semantic and 4-segment versions accurately', () => {
   assert.equal(compareVersions('2.1.0', '2.0.0'), 1);
   assert.equal(compareVersions('v2.1.0', '2.1.0'), 0);
   assert.equal(compareVersions('2.0.9', '2.1.0'), -1);
   assert.equal(compareVersions('2.10.0', '2.2.0'), 1);
+  assert.equal(compareVersions('2.42.0', '2.4.1'), 1);
+  assert.equal(compareVersions('2.42.0.1', '2.42.0'), 1);
+  assert.equal(compareVersions('2.42.0.2', '2.42.0.1'), 1);
+  assert.equal(compareVersions('2.42.1', '2.42.0.9'), 1);
 });
 
 test('parseGitHubReleasePayload detects update and picks trusted zip asset', () => {
@@ -312,8 +317,14 @@ test('UpdateManager.applyUpdate installs both flat and legacy nested release ZIP
       };
 
       const mgr = new UpdateManager(dataDir, '2.2.1');
-      const res = await mgr.applyUpdate(installDir, mockFetch);
+      let apiHits = 0;
+      const countingFetch = async (url) => {
+        if (url.endsWith('/releases/latest')) apiHits++;
+        return mockFetch(url);
+      };
+      const res = await mgr.applyUpdate(installDir, countingFetch);
       assert.equal(res.status, 'updated', `case=${name}, message=${res.message}`);
+      assert.equal(apiHits, 1, 'applyUpdate must reuse release metadata instead of calling GitHub API twice');
       assert.equal(res.currentVersion, '2.2.2');
       assert.equal(existsSync(join(installDir, 'plugin.json')), true);
       assert.equal(existsSync(join(installDir, 'bin', 'server.mjs')), true);
@@ -324,6 +335,87 @@ test('UpdateManager.applyUpdate installs both flat and legacy nested release ZIP
 
     await runCase('flat', false);
     await runCase('nested', true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UpdateManager.applyUpdate fails closed when checksums.txt cannot be fetched and UsageBarService persists customModelRates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-upd-failclosed-'));
+  try {
+    const dataDir = join(dir, 'data');
+    const installDir = join(dir, 'install');
+    const appDir = join(dir, 'app');
+    mkdirSync(installDir, { recursive: true });
+    mkdirSync(appDir, { recursive: true });
+    writeFileSync(join(installDir, 'marker.txt'), 'intact', 'utf8');
+
+    const releaseJson = {
+      tag_name: 'v9.9.9',
+      html_url: 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases/tag/v9.9.9',
+      assets: [
+        {
+          name: 'antigravity-usage-bar-v9.9.9.zip',
+          browser_download_url: 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases/download/v9.9.9/antigravity-usage-bar-v9.9.9.zip',
+        },
+        {
+          name: 'checksums.txt',
+          browser_download_url: 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases/download/v9.9.9/checksums.txt',
+        },
+      ],
+    };
+
+    const mgr = new UpdateManager(dataDir, '2.4.1');
+    let releaseCalls = 0;
+    const mockFetch = async (url) => {
+      if (url.endsWith('/releases/latest')) {
+        releaseCalls++;
+        return new Response(JSON.stringify(releaseJson), { status: 200 });
+      }
+      if (url.endsWith('.zip')) {
+        return new Response(Buffer.from('fake-zip-bytes'), { status: 200 });
+      }
+      if (url.endsWith('checksums.txt')) {
+        return new Response('server error', { status: 500 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const res = await mgr.applyUpdate(installDir, mockFetch);
+    assert.equal(releaseCalls, 1);
+    assert.equal(res.status, 'error');
+    assert.ok(res.message?.includes('SHA-256'), `expected fail-closed SHA-256 error, got: ${res.message}`);
+    assert.equal(readFileSync(join(installDir, 'marker.txt'), 'utf8'), 'intact');
+
+    // UsageBarService.setPreferences forwards customModelRates
+    const svc = new UsageBarService(dataDir, appDir);
+    const saved = await svc.setPreferences({
+      customModelRates: {
+        'partner-test-1': { inputPerMillionUsd: 2.5, cacheReadPerMillionUsd: 0.25, outputPerMillionUsd: 12.5 },
+      },
+    });
+    assert.deepEqual(saved.customModelRates?.['partner-test-1'], {
+      inputPerMillionUsd: 2.5,
+      cacheReadPerMillionUsd: 0.25,
+      outputPerMillionUsd: 12.5,
+    });
+
+    // HTML redirect fallback preserves 4-segment hotfix versions like v2.42.0.1
+    const htmlMgr = new UpdateManager(join(dir, 'html-data'), '2.42.0');
+    const htmlSnap = await htmlMgr.checkIfNeeded(true, async (url) => {
+      if (url.includes('api.github.com')) {
+        return new Response('rate limited', { status: 403 });
+      }
+      const res = new Response('', { status: 200 });
+      Object.defineProperty(res, 'url', {
+        value: 'https://github.com/DrFanghaiz/antigravity-usage-bar/releases/tag/v2.42.0.1',
+      });
+      return res;
+    });
+    assert.equal(htmlSnap.status, 'update_available');
+    assert.equal(htmlSnap.latestVersion, '2.42.0.1');
+    assert.equal(htmlSnap.hasUpdate, true);
+    assert.equal(htmlSnap.assetName, 'antigravity-usage-bar-v2.42.0.1.zip');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

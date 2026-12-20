@@ -1616,10 +1616,120 @@ select {
   padding: 2px 0;
 }
 
+.timeline-svg-wrap {
+  position: relative;
+  min-width: 0;
+}
+
 .timeline-svg {
   width: 100%;
   height: 112px;
   display: block;
+  cursor: crosshair;
+}
+
+.timeline-tooltip {
+  position: absolute;
+  top: 4px;
+  left: 8px;
+  z-index: 10;
+  pointer-events: none;
+  min-width: 148px;
+  max-width: 240px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg-card) 94%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-popover);
+  border: 0.5px solid var(--border-subtle);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.timeline-tooltip[hidden] {
+  display: none;
+}
+
+.timeline-tip-time {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.timeline-tip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.timeline-tip-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.timeline-tip-val {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.conv-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.conv-search-input {
+  width: 180px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: var(--text-xs);
+}
+
+.conv-sort-select {
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+}
+
+.conv-more-row {
+  display: flex;
+  justify-content: center;
+  padding-top: var(--sp-2);
+}
+
+.cal-sub-heading {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin: 0 0 6px;
+}
+
+.cal-model-section {
+  margin-bottom: var(--sp-3);
+}
+
+.think-sub {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.day-filter-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .timeline-legend {

@@ -1,6 +1,7 @@
 import { resolveLocale, t, type ResolvedLocale } from '../shared/i18n.js';
 import type {
   AntigravityPlanKey,
+  ConversationRankItem,
   CustomModelRate,
   DailyUsageBucket,
   GroupRangeDelta,
@@ -21,6 +22,7 @@ const AUTO_REFRESH_MS = 5 * 60 * 1000;
 
 export type DashboardTab = 'overview' | 'details' | 'settings';
 export type HeatmapMetric = 'tokens' | 'requests' | 'usd';
+export type ConvSortKey = 'tokens' | 'usd' | 'recent' | 'reqs';
 
 export interface DashboardTransport {
   refresh(args: { preset: RangePreset; startMs?: number; endMs?: number; force: boolean }): Promise<UsageDashboardPayload>;
@@ -61,6 +63,9 @@ interface UiState {
   exportOpen: boolean;
   calDetailsOpen: boolean;
   copiedCdpFlag: boolean;
+  convSearch: string;
+  convSort: ConvSortKey;
+  convExpanded: boolean;
 }
 
 function esc(value: unknown): string {
@@ -188,7 +193,7 @@ function buildExportData(payload: UsageDashboardPayload, fmt: 'md' | 'csv' | 'js
   }
   if (fmt === 'csv') {
     const lines: string[] = [
-      ['Section', 'Name', 'Requests', 'InputTokens', 'CacheReadTokens', 'OutputTokens', 'TotalTokens', 'ApiUsd', 'Est5h', 'EstWeekly', 'LastActive'].join(','),
+      ['Section', 'Name', 'Requests', 'InputTokens', 'CacheReadTokens', 'OutputTokens', 'ThinkingTokens', 'TotalTokens', 'ApiUsd', 'Est5h', 'EstWeekly', 'LastActive'].join(','),
     ];
     for (const m of payload.localUsage.models) {
       lines.push(
@@ -199,6 +204,7 @@ function buildExportData(payload: UsageDashboardPayload, fmt: 'md' | 'csv' | 'js
           m.inputTokens,
           m.cacheReadTokens,
           m.outputTokens,
+          m.thinkingTokens,
           m.totalTokens,
           m.apiEquivalentUsd ?? '',
           '',
@@ -215,6 +221,7 @@ function buildExportData(payload: UsageDashboardPayload, fmt: 'md' | 'csv' | 'js
           'conversation',
           c.title ? `${c.title} (${c.conversationId.slice(0, 8)})` : c.conversationId,
           c.requestCount,
+          '',
           '',
           '',
           '',
@@ -247,11 +254,11 @@ function buildExportData(payload: UsageDashboardPayload, fmt: 'md' | 'csv' | 'js
     '',
     '## Models',
     '',
-    '| Model | Requests | Input | Cache Read | Output | Total | API USD |',
-    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Model | Requests | Input | Cache Read | Output | Thinking | Total | API USD |',
+    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...payload.localUsage.models.map(
       (m) =>
-        `| ${m.model} | ${m.requestCount} | ${m.inputTokens} | ${m.cacheReadTokens} | ${m.outputTokens} | ${m.totalTokens} | ${m.apiEquivalentUsd !== null ? `$${m.apiEquivalentUsd.toFixed(2)}` : '—'} |`,
+        `| ${m.model} | ${m.requestCount} | ${m.inputTokens} | ${m.cacheReadTokens} | ${m.outputTokens} | ${m.thinkingTokens} | ${m.totalTokens} | ${m.apiEquivalentUsd !== null ? `$${m.apiEquivalentUsd.toFixed(2)}` : '—'} |`,
     ),
     '',
     '## Top Conversations',
@@ -377,10 +384,38 @@ export function createDashboardController(transport: DashboardTransport) {
     exportOpen: false,
     calDetailsOpen: false,
     copiedCdpFlag: false,
+    convSearch: '',
+    convSort: 'tokens',
+    convExpanded: false,
   };
 
   let requestSeq = 0;
   let autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let countdownTimer: ReturnType<typeof setInterval> | null = null;
+  let timelineMeta: {
+    minT: number;
+    maxT: number;
+    padL: number;
+    plotW: number;
+    W: number;
+    series: QuotaTimelineSeries[];
+    colors: string[];
+  } | null = null;
+
+  function tickCountdowns(): void {
+    if (document.visibilityState !== 'visible' || !state.payload) return;
+    const loc = resolveLocale(state.payload.preferences.locale);
+    const now = Date.now();
+    document.querySelectorAll<HTMLElement>('[data-reset-ms]').forEach((el) => {
+      const raw = el.getAttribute('data-reset-ms');
+      if (!raw) return;
+      const ms = Number(raw);
+      if (Number.isFinite(ms) && ms > 0) {
+        const nextText = fmtCountdown(ms, now, loc);
+        if (el.textContent !== nextText) el.textContent = nextText;
+      }
+    });
+  }
 
   function scheduleAutoRefresh(): void {
     if (autoRefreshTimer) {
@@ -541,7 +576,7 @@ export function createDashboardController(transport: DashboardTransport) {
           <div class="quota-bar-fill ${tone || 'ok'}" style="width:${fillWidth.toFixed(1)}%"></div>
         </div>
         <div class="quota-card-meta">
-          <span>${esc(resetText)}</span>
+          <span${group.resetTimeMs ? ` data-reset-ms="${group.resetTimeMs}"` : ''}>${esc(resetText)}</span>
           <button type="button" class="btn btn-ghost" data-action="toggle-group" data-group="${esc(group.key)}" aria-expanded="${isExpanded}">
             ${group.models.length} ${esc(t(loc, 'modelsCountUnit'))} ${isExpanded ? '▴' : '▾'}
           </button>
@@ -553,7 +588,10 @@ export function createDashboardController(transport: DashboardTransport) {
 
   function renderQuotaTimeline(seriesList: QuotaTimelineSeries[], loc: ResolvedLocale): string {
     const valid = seriesList.filter((s) => s.points.length >= 2);
-    if (valid.length === 0) return '';
+    if (valid.length === 0) {
+      timelineMeta = null;
+      return '';
+    }
     let minT = Infinity;
     let maxT = -Infinity;
     for (const s of valid) {
@@ -562,7 +600,10 @@ export function createDashboardController(transport: DashboardTransport) {
         if (p.tsMs > maxT) maxT = p.tsMs;
       }
     }
-    if (!Number.isFinite(minT) || !Number.isFinite(maxT) || maxT <= minT) return '';
+    if (!Number.isFinite(minT) || !Number.isFinite(maxT) || maxT <= minT) {
+      timelineMeta = null;
+      return '';
+    }
 
     const W = 680;
     const H = 112;
@@ -576,6 +617,7 @@ export function createDashboardController(transport: DashboardTransport) {
     const yOf = (pct: number) => padT + (1 - Math.max(0, Math.min(100, pct)) / 100) * plotH;
 
     const colors = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)'];
+    timelineMeta = { minT, maxT, padL, plotW, W, series: valid, colors };
     const resetXs = new Set<number>();
     const pathsHtml = valid
       .map((s, idx) => {
@@ -619,13 +661,17 @@ export function createDashboardController(transport: DashboardTransport) {
             <span>50%</span>
             <span>0%</span>
           </div>
-          <svg class="timeline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-            <line x1="${padL}" y1="${yOf(100).toFixed(1)}" x2="${W - padR}" y2="${yOf(100).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
-            <line x1="${padL}" y1="${yOf(50).toFixed(1)}" x2="${W - padR}" y2="${yOf(50).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
-            <line x1="${padL}" y1="${yOf(0).toFixed(1)}" x2="${W - padR}" y2="${yOf(0).toFixed(1)}" stroke="var(--border-subtle)" vector-effect="non-scaling-stroke"/>
-            ${resetLines}
-            ${pathsHtml}
-          </svg>
+          <div class="timeline-svg-wrap">
+            <svg class="timeline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+              <line x1="${padL}" y1="${yOf(100).toFixed(1)}" x2="${W - padR}" y2="${yOf(100).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
+              <line x1="${padL}" y1="${yOf(50).toFixed(1)}" x2="${W - padR}" y2="${yOf(50).toFixed(1)}" stroke="var(--border-subtle)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
+              <line x1="${padL}" y1="${yOf(0).toFixed(1)}" x2="${W - padR}" y2="${yOf(0).toFixed(1)}" stroke="var(--border-subtle)" vector-effect="non-scaling-stroke"/>
+              ${resetLines}
+              ${pathsHtml}
+              <line class="timeline-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--text-muted)" stroke-width="1" stroke-dasharray="2 2" opacity="0" vector-effect="non-scaling-stroke"/>
+            </svg>
+            <div class="timeline-tooltip" hidden></div>
+          </div>
         </div>
         <div class="timeline-legend">
           <div class="timeline-legend-left">${legendItems}</div>
@@ -805,6 +851,71 @@ export function createDashboardController(transport: DashboardTransport) {
     `;
   }
 
+  function renderConvTableHtml(items: ConversationRankItem[], loc: ResolvedLocale, canJump: boolean): string {
+    if (items.length === 0) {
+      return `<div class="empty-note">${t(loc, 'noConversations')}</div>`;
+    }
+    const q = state.convSearch.trim().toLowerCase();
+    const filtered = q
+      ? items.filter((c) => (c.title || '').toLowerCase().includes(q) || c.conversationId.toLowerCase().includes(q))
+      : items.slice();
+    if (filtered.length === 0) {
+      return `<div class="empty-note">${esc(t(loc, 'convNoMatch'))}</div>`;
+    }
+    filtered.sort((a, b) => {
+      if (state.convSort === 'usd') {
+        const diff = (b.apiEquivalentUsd ?? -1) - (a.apiEquivalentUsd ?? -1);
+        return diff !== 0 ? diff : b.totalTokens - a.totalTokens;
+      }
+      if (state.convSort === 'recent') {
+        return b.lastActivityMs - a.lastActivityMs || b.totalTokens - a.totalTokens;
+      }
+      if (state.convSort === 'reqs') {
+        return b.requestCount - a.requestCount || b.totalTokens - a.totalTokens;
+      }
+      return b.totalTokens - a.totalTokens || b.lastActivityMs - a.lastActivityMs;
+    });
+    const limit = state.convExpanded ? filtered.length : 10;
+    const shown = filtered.slice(0, limit);
+    const moreBtn =
+      filtered.length > 10
+        ? `<div class="conv-more-row"><button type="button" class="btn btn-ghost" data-action="toggle-conv-expand">${esc(state.convExpanded ? t(loc, 'convShowLess') : t(loc, 'convShowMore', { count: filtered.length }))}</button></div>`
+        : '';
+    return `<div class="table-wrap"><table class="model-table">
+        <thead>
+          <tr>
+            <th>${esc(t(loc, 'colConv'))}</th>
+            <th>${esc(t(loc, 'colLastActive'))}</th>
+            <th>${esc(t(loc, 'colReq'))}</th>
+            <th>Token</th>
+            <th>${esc(t(loc, 'colEst5h'))}</th>
+            <th>${esc(t(loc, 'colEstWeekly'))}</th>
+            <th>${esc(t(loc, 'colApi'))}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${shown
+            .map((c) => {
+              const label = c.title || c.conversationId.slice(0, 10);
+              const tip = c.title ? `${c.title}\n${c.conversationId}` : c.conversationId;
+              const titleCell = canJump
+                ? `<button type="button" class="conv-link-btn" data-action="open-conv" data-conv="${esc(c.conversationId)}" title="${esc(`${t(loc, 'openInChatTitle')} | ${tip}`)}">${esc(label)}</button>`
+                : `<span class="conv-title-text" title="${esc(tip)}">${esc(label)}</span>`;
+              return `<tr>
+                <td>${titleCell}</td>
+                <td class="cell-muted">${fmtShortDateTime(c.lastActivityMs)}</td>
+                <td>${c.requestCount}</td>
+                <td>${fmtTokens(c.totalTokens, loc)}</td>
+                <td>${esc(fmtEstimatePct(c.estimate5h, loc))}</td>
+                <td>${esc(fmtEstimatePct(c.estimateWeekly, loc))}</td>
+                <td>${esc(fmtUsd(c.apiEquivalentUsd, c.apiEquivalentStatus, loc))}</td>
+              </tr>`;
+            })
+            .join('')}
+        </tbody>
+      </table></div>${moreBtn}`;
+  }
+
   function render(): void {
     const root = document.getElementById('app');
     if (!root) return;
@@ -904,9 +1015,11 @@ export function createDashboardController(transport: DashboardTransport) {
     const activeInput = selectedDay ? selectedDay.inputTokens : localUsage.inputTokens;
     const activeCache = selectedDay ? selectedDay.cacheReadTokens : localUsage.cacheReadTokens;
     const activeOutput = selectedDay ? selectedDay.outputTokens : localUsage.outputTokens;
+    const activeThinking = selectedDay ? (selectedDay.thinkingTokens ?? 0) : localUsage.thinkingTokens;
     const activeTotal = selectedDay ? selectedDay.totalTokens : localUsage.totalTokens;
     const activeUsd = selectedDay ? selectedDay.apiEquivalentUsd : localUsage.apiEquivalentUsd;
     const activeRequests = selectedDay ? (selectedDay.requestCount ?? 0) : localUsage.totalRequests;
+    const activeModels = selectedDay?.models ?? localUsage.models;
     const activeUsdStatus = selectedDay
       ? selectedDay.totalTokens === 0
         ? 'zero'
@@ -961,6 +1074,15 @@ export function createDashboardController(transport: DashboardTransport) {
         ? `<span class="kpi-sub-line">${esc(t(loc, 'wowLabel'))} <span class="wow-badge ${wow.deltaPercent > 5 ? 'up' : wow.deltaPercent < -5 ? 'down' : 'flat'}">${wow.deltaPercent > 0 ? `↑ +${wow.deltaPercent}%` : wow.deltaPercent < 0 ? `↓ ${wow.deltaPercent}%` : '0%'}</span> (${fmtTokens(wow.prevTokens, loc)})</span>`
         : '';
 
+    const activeThinkingPct =
+      activeThinking > 0 && activeOutput > 0
+        ? Math.min(100, Math.round((activeThinking / activeOutput) * 100))
+        : null;
+    const thinkingSubLine =
+      activeThinking > 0 && activeThinkingPct !== null
+        ? `<span class="kpi-sub-line">${esc(t(loc, 'thinkingOfOutput', { tokens: fmtTokens(activeThinking, loc), pct: activeThinkingPct }))}</span>`
+        : '';
+
     const spark = localUsage.sparkline ?? [];
     const kpiGridHtml = `
       <section class="kpi-grid" aria-label="${esc(t(loc, 'kpiLocalEst'))}">
@@ -984,6 +1106,7 @@ export function createDashboardController(transport: DashboardTransport) {
           <div class="kpi-sub-stack">
             <span class="kpi-sub-line">${fmtTokens(activeInput, loc)} ${t(loc, 'nonCachedInput')} · ${fmtTokens(activeOutput, loc)} ${t(loc, 'outputShort')}</span>
             <span class="kpi-sub-line">${cacheRate ? `${t(loc, 'cacheHit')} <span class="kpi-highlight">${cacheRate}%</span> (${fmtTokens(activeCache, loc)})` : `${activeRequests} ${t(loc, 'requestsUnit')}`}</span>
+            ${thinkingSubLine}
             ${wowLine}
           </div>
           ${renderSparkline(spark, (p) => p.totalTokens, 'tok')}
@@ -1025,20 +1148,20 @@ export function createDashboardController(transport: DashboardTransport) {
           </div>`
         : `<div class="empty-note">${t(loc, 'noLocalTokens')}</div>`;
 
-    const totalRangeTok = Math.max(1, localUsage.totalTokens);
+    const totalActiveTok = Math.max(1, activeTotal);
     const fmtSharePct = (tok: number): string => {
-      if (localUsage.totalTokens <= 0 || tok <= 0) return '0%';
-      const p = (tok / totalRangeTok) * 100;
+      if (activeTotal <= 0 || tok <= 0) return '0%';
+      const p = (tok / totalActiveTok) * 100;
       return p >= 1 ? `${Math.round(p)}%` : '<1%';
     };
 
     const topModelsBarsHtml =
-      localUsage.models.length > 0
+      activeModels.length > 0
         ? `<div class="model-bars">
-            ${localUsage.models
+            ${activeModels
               .slice(0, 5)
               .map((m) => {
-                const maxTok = Math.max(1, localUsage.models[0].totalTokens);
+                const maxTok = Math.max(1, activeModels[0].totalTokens);
                 const pctW = Math.max(3, Math.round((m.totalTokens / maxTok) * 100));
                 const usdText =
                   m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null
@@ -1061,7 +1184,7 @@ export function createDashboardController(transport: DashboardTransport) {
         : '';
 
     const fullModelTableHtml =
-      localUsage.models.length > 0
+      activeModels.length > 0
         ? `<div class="table-wrap"><table class="model-table">
             <thead>
               <tr>
@@ -1074,14 +1197,22 @@ export function createDashboardController(transport: DashboardTransport) {
               </tr>
             </thead>
             <tbody>
-              ${localUsage.models
+              ${activeModels
                 .map((m) => {
-                  const shareW = localUsage.totalTokens > 0 ? Math.max(2, Math.round((m.totalTokens / totalRangeTok) * 100)) : 0;
+                  const shareW = activeTotal > 0 ? Math.max(2, Math.round((m.totalTokens / totalActiveTok) * 100)) : 0;
+                  const thinkPct =
+                    m.thinkingTokens > 0 && m.outputTokens > 0
+                      ? Math.min(100, Math.round((m.thinkingTokens / m.outputTokens) * 100))
+                      : null;
+                  const outCell =
+                    m.thinkingTokens > 0
+                      ? `<span title="${esc(`${t(loc, 'thinkingLabel')}: ${fmtTokens(m.thinkingTokens, loc)}`)}">${fmtTokens(m.outputTokens, loc)} <span class="think-sub">(${esc(t(loc, 'thinkingShort'))} ${thinkPct !== null ? `${thinkPct}%` : fmtTokens(m.thinkingTokens, loc)})</span></span>`
+                      : fmtTokens(m.outputTokens, loc);
                   return `<tr>
                     <td>${esc(m.model)}</td>
                     <td>${m.requestCount}</td>
                     <td>${fmtTokens(m.inputTokens, loc)} / ${fmtTokens(m.cacheReadTokens, loc)}${m.cacheHitPercent !== null ? ` (${m.cacheHitPercent}%)` : ''}</td>
-                    <td>${fmtTokens(m.outputTokens, loc)}</td>
+                    <td>${outCell}</td>
                     <td><div class="tbl-share-cell"><span>${fmtTokens(m.totalTokens, loc)}</span><span class="tbl-mini-bar" aria-hidden="true"><span class="tbl-mini-fill" style="width:${shareW}%"></span></span></div></td>
                     <td>${m.pricingStatus === 'priced' && m.apiEquivalentUsd !== null ? fmtUsd(m.apiEquivalentUsd, 'ok', loc) : t(loc, 'unpriced')}</td>
                   </tr>`;
@@ -1093,42 +1224,7 @@ export function createDashboardController(transport: DashboardTransport) {
 
     const topConversations = localUsage.topConversations ?? [];
     const canJump = Boolean(transport.navigateConversation);
-    const fullConvTableHtml =
-      topConversations.length > 0
-        ? `<div class="table-wrap"><table class="model-table">
-            <thead>
-              <tr>
-                <th>${esc(t(loc, 'colConv'))}</th>
-                <th>${esc(t(loc, 'colLastActive'))}</th>
-                <th>${esc(t(loc, 'colReq'))}</th>
-                <th>Token</th>
-                <th>${esc(t(loc, 'colEst5h'))}</th>
-                <th>${esc(t(loc, 'colEstWeekly'))}</th>
-                <th>${esc(t(loc, 'colApi'))}</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${topConversations
-                .map((c) => {
-                  const label = c.title || c.conversationId.slice(0, 10);
-                  const tip = c.title ? `${c.title}\n${c.conversationId}` : c.conversationId;
-                  const titleCell = canJump
-                    ? `<button type="button" class="conv-link-btn" data-action="open-conv" data-conv="${esc(c.conversationId)}" title="${esc(`${t(loc, 'openInChatTitle')} | ${tip}`)}">${esc(label)}</button>`
-                    : `<span class="conv-title-text" title="${esc(tip)}">${esc(label)}</span>`;
-                  return `<tr>
-                    <td>${titleCell}</td>
-                    <td class="cell-muted">${fmtShortDateTime(c.lastActivityMs)}</td>
-                    <td>${c.requestCount}</td>
-                    <td>${fmtTokens(c.totalTokens, loc)}</td>
-                    <td>${esc(fmtEstimatePct(c.estimate5h, loc))}</td>
-                    <td>${esc(fmtEstimatePct(c.estimateWeekly, loc))}</td>
-                    <td>${esc(fmtUsd(c.apiEquivalentUsd, c.apiEquivalentStatus, loc))}</td>
-                  </tr>`;
-                })
-                .join('')}
-            </tbody>
-          </table></div>`
-        : `<div class="empty-note">${t(loc, 'noConversations')}</div>`;
+    const fullConvTableHtml = renderConvTableHtml(topConversations, loc, canJump);
 
     const burns = payload.quotaBurns ?? {};
     const rollingWeekly = payload.weekComparison?.estimateWeekly ?? localUsage.estimateWeekly;
@@ -1142,12 +1238,20 @@ export function createDashboardController(transport: DashboardTransport) {
       const barTone = remTone || 'accent';
       const usedText = fmtEstimatePct(rollingWeekly, loc);
       const planLabel = planDisplayName(rollingWeekly.planKey);
+      const partialWeeklyBadge = rollingWeekly.isIncomplete
+        ? `<span class="badge-soft badge-warn" title="${esc(rollingWeekly.unbenchmarkedModels.join(', '))}">${esc(t(loc, 'partialTag'))}</span>`
+        : '';
+      const weeklyNoteText = payload.hasMultipleAccounts
+        ? `${t(loc, 'quotaWeeklyNote')} · ${t(loc, 'multiAccountWeeklyNote')}`
+        : t(loc, 'quotaWeeklyNote');
       return `
         <article class="quota-row-card is-weekly-card" aria-label="${esc(t(loc, 'quotaWeeklyCardTitle'))}">
           <div class="quota-card-top">
             <div class="quota-group-name">
               <span>${esc(t(loc, 'quotaWeeklyCardTitle'))}</span>
               <span class="badge-soft badge-accent">${esc(t(loc, 'quotaWeeklyRollingTag'))}</span>
+              <span class="badge-soft badge-neutral">${esc(t(loc, 'quotaWeeklyGeminiTag'))}</span>
+              ${partialWeeklyBadge}
             </div>
             <div class="quota-pct-display ${remTone}">
               <span class="quota-pct-prefix">≈</span><span class="quota-pct-num">${esc(remPct.toFixed(1))}</span><span class="quota-pct-unit">%</span>
@@ -1160,7 +1264,7 @@ export function createDashboardController(transport: DashboardTransport) {
             <span>${esc(t(loc, 'quotaWeeklyUsedPrefix'))} ${esc(usedText)} · ${esc(planLabel)}</span>
             <span>${esc(t(loc, 'quotaWeeklyLeftSuffix'))}</span>
           </div>
-          <div class="quota-weekly-note">${esc(t(loc, 'quotaWeeklyNote'))}</div>
+          <div class="quota-weekly-note">${esc(weeklyNoteText)}</div>
         </article>
       `;
     };
@@ -1210,42 +1314,77 @@ export function createDashboardController(transport: DashboardTransport) {
       calReady && cal && cal.medianRelErrorPct !== null && cal.medianRelErrorPct !== undefined
         ? ` · ${t(loc, 'calAccuracyPrefix')} ±${cal.medianRelErrorPct}%`
         : '';
+    const calModelEntries = Object.entries(cal?.byModel ?? {}).sort(([, a], [, b]) => b.observedPp - a.observedPp);
+    const calModelSuffix =
+      calReady && calModelEntries.length > 0
+        ? ` · ${t(loc, 'calByModelCount', { count: calModelEntries.length })}`
+        : '';
     const calText = calReady && cal
-      ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount}/${cal.observedPp}pp)${calWeeklyReady ? ` · ${t(loc, 'weeklyShort')} ×${(cal.factorWeekly ?? 1).toFixed(3)}` : ''}${calAccSuffix}`
+      ? `5h ×${cal.factor5h.toFixed(3)} (${cal.segmentCount}/${cal.observedPp}pp)${calWeeklyReady ? ` · ${t(loc, 'weeklyShort')} ×${(cal.factorWeekly ?? 1).toFixed(3)}` : ''}${calAccSuffix}${calModelSuffix}`
       : t(loc, 'collectingCalibration', { segments: cal?.segmentCount ?? 0, points: cal?.observedPp ?? 0 });
     const calRecords = cal?.records ?? [];
+    const calByModelHtml =
+      calModelEntries.length > 0
+        ? `<div class="cal-model-section">
+            <h3 class="cal-sub-heading">${esc(t(loc, 'calByModelTitle'))}</h3>
+            <div class="table-wrap"><table class="model-table">
+              <thead>
+                <tr>
+                  <th>${esc(t(loc, 'colModel'))}</th>
+                  <th>${esc(t(loc, 'calFactor5hCol'))}</th>
+                  <th>${esc(t(loc, 'calFactorWeeklyCol'))}</th>
+                  <th>${esc(t(loc, 'calMassCol'))}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${calModelEntries
+                  .map(
+                    ([mk, mf]) => `<tr>
+                      <td>${esc(mk)}</td>
+                      <td>×${mf.factor5h.toFixed(3)}</td>
+                      <td>×${mf.factorWeekly.toFixed(3)}</td>
+                      <td>${mf.observedPp.toFixed(1)} pp</td>
+                    </tr>`,
+                  )
+                  .join('')}
+              </tbody>
+            </table></div>
+          </div>`
+        : '';
     const calDetailsTableHtml =
       state.calDetailsOpen
-        ? `<div class="cal-log-wrap">${
-            calRecords.length > 0
-              ? `<div class="table-wrap"><table class="model-table">
-                  <thead>
-                    <tr>
-                      <th>${esc(t(loc, 'liveQuotaTitle'))}</th>
-                      <th>${esc(t(loc, 'colWindow'))}</th>
-                      <th>${esc(t(loc, 'colPredicted'))}</th>
-                      <th>${esc(t(loc, 'colCalibrated'))}</th>
-                      <th>${esc(t(loc, 'colObserved'))}</th>
-                      <th>${esc(t(loc, 'colRatio'))}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${calRecords
-                      .map(
-                        (r) => `<tr>
-                          <td>${esc(r.groupLabel)}</td>
-                          <td>${r.windowKind === 'weekly' ? t(loc, 'winWeekly') : '5h'}</td>
-                          <td>${r.predictedPp.toFixed(1)} pp</td>
-                          <td>${r.calibratedPp !== undefined ? `${r.calibratedPp.toFixed(1)} pp` : '—'}</td>
-                          <td>${r.observedPp.toFixed(1)} pp</td>
-                          <td>×${r.ratio.toFixed(2)}</td>
-                        </tr>`,
-                      )
-                      .join('')}
-                  </tbody>
-                </table></div>`
-              : `<div class="empty-note">${t(loc, 'noCalibrationSegments')}</div>`
-          }</div>`
+        ? `<div class="cal-log-wrap">
+            ${calByModelHtml}
+            ${
+              calRecords.length > 0
+                ? `<div class="table-wrap"><table class="model-table">
+                    <thead>
+                      <tr>
+                        <th>${esc(t(loc, 'liveQuotaTitle'))}</th>
+                        <th>${esc(t(loc, 'colWindow'))}</th>
+                        <th>${esc(t(loc, 'colPredicted'))}</th>
+                        <th>${esc(t(loc, 'colCalibrated'))}</th>
+                        <th>${esc(t(loc, 'colObserved'))}</th>
+                        <th>${esc(t(loc, 'colRatio'))}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${calRecords
+                        .map(
+                          (r) => `<tr>
+                            <td>${esc(r.groupLabel)}</td>
+                            <td>${r.windowKind === 'weekly' ? t(loc, 'winWeekly') : '5h'}</td>
+                            <td>${r.predictedPp.toFixed(1)} pp</td>
+                            <td>${r.calibratedPp !== undefined ? `${r.calibratedPp.toFixed(1)} pp` : '—'}</td>
+                            <td>${r.observedPp.toFixed(1)} pp</td>
+                            <td>×${r.ratio.toFixed(2)}</td>
+                          </tr>`,
+                        )
+                        .join('')}
+                    </tbody>
+                  </table></div>`
+                : `<div class="empty-note">${t(loc, 'noCalibrationSegments')}</div>`
+            }</div>`
         : '';
 
     const mdStateLabel =
@@ -1294,17 +1433,32 @@ export function createDashboardController(transport: DashboardTransport) {
       bodyHtml = `
         <section class="section-card" aria-label="${esc(t(loc, 'modelDetailsTitle'))}">
           <div class="card-head">
-            <h2 class="card-title">${esc(t(loc, 'modelDetailsTitle'))}</h2>
-            <span class="card-sub">${localUsage.models.length} ${esc(t(loc, 'modelsCountUnit'))} / ${localUsage.totalRequests} ${esc(t(loc, 'requestsUnit'))}</span>
+            <h2 class="card-title">${esc(t(loc, 'modelDetailsTitle'))}${selectedDay ? ` (${esc(selectedDay.dateKey.slice(5))})` : ''}</h2>
+            <span class="card-sub">${activeModels.length} ${esc(t(loc, 'modelsCountUnit'))} / ${activeRequests} ${esc(t(loc, 'requestsUnit'))}</span>
           </div>
           ${fullModelTableHtml}
         </section>
         <section class="section-card" aria-label="${esc(t(loc, 'convRankingTitle'))}">
           <div class="card-head">
-            <h2 class="card-title">${esc(t(loc, 'convRankingTitle'))}</h2>
-            <span class="card-sub">${esc(t(loc, 'subagentsMerged'))}</span>
+            <div class="card-title-group">
+              <h2 class="card-title">${esc(t(loc, 'convRankingTitle'))}</h2>
+              <span class="card-sub">${esc(t(loc, 'subagentsMerged'))}</span>
+            </div>
+            ${
+              topConversations.length > 0
+                ? `<div class="conv-controls">
+                    <input id="conv-search-input" type="search" class="field-input conv-search-input" placeholder="${esc(t(loc, 'convSearchPlaceholder'))}" value="${esc(state.convSearch)}" aria-label="${esc(t(loc, 'convSearchPlaceholder'))}" />
+                    <select id="conv-sort-select" class="field-input conv-sort-select" aria-label="${esc(t(loc, 'convRankingTitle'))}">
+                      <option value="tokens" ${state.convSort === 'tokens' ? 'selected' : ''}>${esc(t(loc, 'convSortTokens'))}</option>
+                      <option value="usd" ${state.convSort === 'usd' ? 'selected' : ''}>${esc(t(loc, 'convSortUsd'))}</option>
+                      <option value="recent" ${state.convSort === 'recent' ? 'selected' : ''}>${esc(t(loc, 'convSortRecent'))}</option>
+                      <option value="reqs" ${state.convSort === 'reqs' ? 'selected' : ''}>${esc(t(loc, 'convSortReqs'))}</option>
+                    </select>
+                  </div>`
+                : ''
+            }
           </div>
-          ${fullConvTableHtml}
+          <div id="conv-table-slot">${fullConvTableHtml}</div>
         </section>
         <section class="section-card" aria-label="${esc(t(loc, 'accountSamplesTitle'))}">
           <div class="card-head">
@@ -1513,7 +1667,10 @@ export function createDashboardController(transport: DashboardTransport) {
     }
 
     const clearDayPillHtml = selectedDay
-      ? `<button type="button" class="day-filter-chip" data-action="clear-day" title="${esc(t(loc, 'clearDayTitle'))}">${esc(t(loc, 'filteredDayPrefix'))} ${esc(selectedDay.dateKey.slice(5))} ×</button>`
+      ? `<span class="day-filter-group">
+          <button type="button" class="day-filter-chip" data-action="clear-day" title="${esc(t(loc, 'clearDayTitle'))}">${esc(t(loc, 'filteredDayPrefix'))} ${esc(selectedDay.dateKey.slice(5))} ×</button>
+          <button type="button" class="btn btn-ghost" data-action="drilldown-day" data-day="${esc(selectedDay.dateKey)}">${esc(t(loc, 'drilldownDayBtn'))}</button>
+        </span>`
       : '';
 
     const filterSectionHtml =
@@ -1689,10 +1846,21 @@ export function createDashboardController(transport: DashboardTransport) {
         const row = idx ? document.querySelector<HTMLElement>(`.custom-rate-row[data-rate-idx="${idx}"]`) : null;
         const modelName = row?.dataset.rateModel || '';
         if (!row || !modelName) return;
-        const inVal = Number(row.querySelector<HTMLInputElement>('[data-rate-field="in"]')?.value ?? '');
-        const cacheVal = Number(row.querySelector<HTMLInputElement>('[data-rate-field="cache"]')?.value ?? '0');
-        const outVal = Number(row.querySelector<HTMLInputElement>('[data-rate-field="out"]')?.value ?? '');
-        if (!Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(cacheVal) || cacheVal < 0 || !Number.isFinite(outVal) || outVal < 0) return;
+        const rawIn = (row.querySelector<HTMLInputElement>('[data-rate-field="in"]')?.value ?? '').trim();
+        const rawCache = (row.querySelector<HTMLInputElement>('[data-rate-field="cache"]')?.value ?? '').trim();
+        const rawOut = (row.querySelector<HTMLInputElement>('[data-rate-field="out"]')?.value ?? '').trim();
+        const inVal = rawIn === '' ? Number.NaN : Number(rawIn);
+        const cacheVal = rawCache === '' ? 0 : Number(rawCache);
+        const outVal = rawOut === '' ? Number.NaN : Number(rawOut);
+        if (
+          !Number.isFinite(inVal) || inVal < 0 || inVal > 10_000 ||
+          !Number.isFinite(cacheVal) || cacheVal < 0 || cacheVal > 10_000 ||
+          !Number.isFinite(outVal) || outVal < 0 || outVal > 10_000
+        ) {
+          state.localError = t(resolveLocale(state.payload?.preferences.locale), 'invalidCustomRate');
+          render();
+          return;
+        }
         const nextRates = {
           ...(state.payload?.preferences.customModelRates ?? {}),
           [modelName]: { inputPerMillionUsd: inVal, cacheReadPerMillionUsd: cacheVal, outputPerMillionUsd: outVal },
@@ -1704,12 +1872,35 @@ export function createDashboardController(transport: DashboardTransport) {
         const nextRates = { ...(state.payload?.preferences.customModelRates ?? {}) };
         delete nextRates[modelName];
         void runRequest(() => transport.setPreferences({ customModelRates: nextRates, ...rangeArgs() }));
+      } else if (action === 'toggle-conv-expand') {
+        state.convExpanded = !state.convExpanded;
+        const slot = document.getElementById('conv-table-slot');
+        if (slot && state.payload) {
+          const loc = resolveLocale(state.payload.preferences.locale);
+          slot.innerHTML = renderConvTableHtml(state.payload.localUsage.topConversations ?? [], loc, Boolean(transport.navigateConversation));
+        } else {
+          render();
+        }
       }
     });
 
     document.addEventListener('change', (event) => {
       const target = event.target as HTMLSelectElement | null;
       if (!target) return;
+      if (target.id === 'conv-sort-select') {
+        const v = target.value as ConvSortKey;
+        if (v === 'tokens' || v === 'usd' || v === 'recent' || v === 'reqs') {
+          state.convSort = v;
+          const slot = document.getElementById('conv-table-slot');
+          if (slot && state.payload) {
+            const loc = resolveLocale(state.payload.preferences.locale);
+            slot.innerHTML = renderConvTableHtml(state.payload.localUsage.topConversations ?? [], loc, Boolean(transport.navigateConversation));
+          } else {
+            render();
+          }
+        }
+        return;
+      }
       if (target.id === 'ui-plan-select') {
         const planKey = target.value === 'auto' ? null : (target.value as AntigravityPlanKey);
         void runRequest(() => transport.setPreferences({ planKey, ...rangeArgs() }));
@@ -1733,6 +1924,70 @@ export function createDashboardController(transport: DashboardTransport) {
       if (!target) return;
       if (target.id === 'custom-start') state.customStartInput = target.value;
       if (target.id === 'custom-end') state.customEndInput = target.value;
+      if (target.id === 'conv-search-input') {
+        state.convSearch = target.value;
+        state.convExpanded = false;
+        const slot = document.getElementById('conv-table-slot');
+        if (slot && state.payload) {
+          const loc = resolveLocale(state.payload.preferences.locale);
+          slot.innerHTML = renderConvTableHtml(state.payload.localUsage.topConversations ?? [], loc, Boolean(transport.navigateConversation));
+        }
+      }
+    });
+
+    document.addEventListener('pointermove', (event) => {
+      if (!timelineMeta) return;
+      const svg = (event.target as Element | null)?.closest<SVGSVGElement>('.timeline-svg');
+      if (!svg) return;
+      const wrap = svg.parentElement;
+      const tip = wrap?.querySelector<HTMLElement>('.timeline-tooltip');
+      const crosshair = svg.querySelector<SVGLineElement>('.timeline-crosshair');
+      if (!wrap || !tip || !crosshair) return;
+
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const frac = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      const { minT, maxT, padL, plotW, series, colors } = timelineMeta;
+      const hoverTs = minT + frac * (maxT - minT);
+      const svgX = padL + frac * plotW;
+
+      crosshair.setAttribute('x1', svgX.toFixed(1));
+      crosshair.setAttribute('x2', svgX.toFixed(1));
+      crosshair.setAttribute('opacity', '0.8');
+
+      const loc = resolveLocale(state.payload?.preferences.locale);
+      const rows = series
+        .map((s, idx) => {
+          // Step-line value: find last sample <= hoverTs, else nearest point
+          let picked = s.points[0];
+          for (let i = 0; i < s.points.length; i++) {
+            if (s.points[i].tsMs <= hoverTs) picked = s.points[i];
+            else break;
+          }
+          const col = colors[idx % colors.length];
+          const resetMark = picked.isReset ? ` [${t(loc, 'timelineResetTag')}]` : '';
+          return `<div class="timeline-tip-row"><span class="timeline-tip-name"><i class="dot" style="background:${col}"></i><span>${esc(s.groupLabel)}</span></span><span class="timeline-tip-val">${picked.remainingPercent.toFixed(1)}%${esc(resetMark)}</span></div>`;
+        })
+        .join('');
+
+      tip.innerHTML = `<div class="timeline-tip-time">${esc(fmtShortDateTime(Math.round(hoverTs)))}</div>${rows}`;
+      tip.hidden = false;
+      const tipW = tip.offsetWidth || 168;
+      const relX = event.clientX - rect.left;
+      const leftPx = relX + 12 + tipW <= rect.width ? relX + 12 : Math.max(4, relX - tipW - 12);
+      tip.style.left = `${Math.round(leftPx)}px`;
+    });
+
+    document.addEventListener('pointerout', (event) => {
+      const svg = (event.target as Element | null)?.closest<SVGSVGElement>('.timeline-svg');
+      if (!svg) return;
+      const related = event.relatedTarget as Node | null;
+      if (related && svg.contains(related)) return;
+      const wrap = svg.parentElement;
+      const tip = wrap?.querySelector<HTMLElement>('.timeline-tooltip');
+      const crosshair = svg.querySelector<SVGLineElement>('.timeline-crosshair');
+      if (tip) tip.hidden = true;
+      if (crosshair) crosshair.setAttribute('opacity', '0');
     });
 
     document.addEventListener('keydown', (event) => {
@@ -1803,6 +2058,7 @@ export function createDashboardController(transport: DashboardTransport) {
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
+        tickCountdowns();
         scheduleAutoRefresh();
         const lastAt = state.payload?.generatedAtMs ?? 0;
         if (Date.now() - lastAt >= AUTO_REFRESH_MS) {
@@ -1837,6 +2093,9 @@ export function createDashboardController(transport: DashboardTransport) {
     mount: () => {
       bindEvents();
       render();
+      if (!countdownTimer) {
+        countdownTimer = setInterval(tickCountdowns, 30_000);
+      }
     },
   };
 }

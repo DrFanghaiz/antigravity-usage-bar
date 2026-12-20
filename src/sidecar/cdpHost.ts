@@ -139,6 +139,10 @@ export function startCdpHost(
             params.locale === 'zh' || params.locale === 'en' || params.locale === 'auto'
               ? (params.locale as UiLocale)
               : undefined,
+          customModelRates:
+            params.customModelRates && typeof params.customModelRates === 'object' && !Array.isArray(params.customModelRates)
+              ? (params.customModelRates as Record<string, { inputPerMillionUsd: number; cacheReadPerMillionUsd: number; outputPerMillionUsd: number }>)
+              : undefined,
         });
       } else if (method === 'resetCalibration') {
         result = core.resetCalibration();

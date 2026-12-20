@@ -131,17 +131,41 @@ export function normalizeModelKey(label: string): string {
   if (codenameMatch) {
     return `gemini-4-${codenameMatch[1]}`;
   }
+  if (/^gemini-3-8-flash(?:-|$)/.test(slug)) return 'gemini-3-8-flash';
+  if (/^gemini-3-1-pro(?:-|$)/.test(slug)) return 'gemini-3-1-pro';
   return slug;
+}
+
+/**
+ * Resolves the canonical model key using display label first, falling back to the
+ * internal machine slug (protobuf field 19) when the display label omits version/family info.
+ */
+export function resolveCanonicalModelKey(modelLabel: string, modelSlug?: string): string {
+  const primary = normalizeModelKey(modelLabel);
+  if (!modelSlug) return primary;
+  const slugKey = normalizeModelKey(modelSlug);
+  if (!slugKey) return primary;
+  if (!primary) return slugKey;
+  if (!/^(?:gemini-\d+-|claude-|gpt-|o[134]-)/.test(primary) && /^(?:gemini-\d+-|claude-|gpt-|o[134]-)/.test(slugKey)) {
+    return slugKey;
+  }
+  return primary;
 }
 
 export function findPublicRate(
   modelLabel: string,
   customRates?: Record<string, CustomModelRate>,
+  modelSlug?: string,
 ): ModelPriceRate | null {
-  const key = normalizeModelKey(modelLabel);
-  if (!key) return null;
+  const key = resolveCanonicalModelKey(modelLabel, modelSlug);
+  const rawSlugKey = modelSlug ? normalizeModelKey(modelSlug) : '';
+  if (!key && !rawSlugKey) return null;
   if (customRates) {
-    const custom = customRates[key] ?? customRates[modelLabel];
+    const custom =
+      customRates[key] ??
+      customRates[modelLabel] ??
+      (rawSlugKey ? customRates[rawSlugKey] : undefined) ??
+      (modelSlug ? customRates[modelSlug] : undefined);
     if (
       custom &&
       Number.isFinite(custom.inputPerMillionUsd) &&
@@ -149,7 +173,7 @@ export function findPublicRate(
       Number.isFinite(custom.outputPerMillionUsd)
     ) {
       return {
-        modelPrefix: key,
+        modelPrefix: key || rawSlugKey,
         inputPerMillionUsd: Math.max(0, custom.inputPerMillionUsd),
         cacheReadPerMillionUsd: Math.max(0, custom.cacheReadPerMillionUsd),
         outputPerMillionUsd: Math.max(0, custom.outputPerMillionUsd),
@@ -159,9 +183,12 @@ export function findPublicRate(
     }
   }
   // Orchestrator / unverified partner models without an explicit public price remain unpriced.
-  for (const rate of PUBLIC_MODEL_RATES) {
-    if (key === rate.modelPrefix || key.startsWith(`${rate.modelPrefix}-`)) {
-      return rate;
+  for (const candidate of rawSlugKey && rawSlugKey !== key ? [key, rawSlugKey] : [key]) {
+    if (!candidate) continue;
+    for (const rate of PUBLIC_MODEL_RATES) {
+      if (candidate === rate.modelPrefix || candidate.startsWith(`${rate.modelPrefix}-`)) {
+        return rate;
+      }
     }
   }
   return null;
@@ -173,8 +200,9 @@ export function calculateApiEquivalentUsd(
   cacheReadTokens: number,
   outputTokens: number,
   customRates?: Record<string, CustomModelRate>,
+  modelSlug?: string,
 ): { usd: number; source: string } | null {
-  const rate = findPublicRate(modelLabel, customRates);
+  const rate = findPublicRate(modelLabel, customRates, modelSlug);
   if (!rate) return null;
   const usd =
     (Math.max(0, inputTokens) * rate.inputPerMillionUsd +

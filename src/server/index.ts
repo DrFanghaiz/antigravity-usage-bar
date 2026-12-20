@@ -12,6 +12,7 @@ import {
 import { z } from 'zod';
 import type {
   AntigravityPlanKey,
+  CustomModelRate,
   InlineDisplayMode,
   QuotaWindowKind,
   RangePreset,
@@ -86,6 +87,7 @@ export class UsageBarService {
     inlineDisplayMode?: InlineDisplayMode;
     lowQuotaThreshold?: number;
     locale?: UiLocale;
+    customModelRates?: Record<string, CustomModelRate>;
   }) {
     if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
       const bridged = await this.bridgeRequest('/preferences', 'POST', patch);
@@ -300,6 +302,16 @@ export async function startServer(): Promise<void> {
         inlineDisplayMode: z.enum(['5h', 'weekly', 'both']).optional(),
         lowQuotaThreshold: z.number().int().min(0).max(50).optional(),
         locale: z.enum(['auto', 'zh', 'en']).optional(),
+        customModelRates: z
+          .record(
+            z.string(),
+            z.object({
+              inputPerMillionUsd: z.number().min(0).max(10_000),
+              cacheReadPerMillionUsd: z.number().min(0).max(10_000),
+              outputPerMillionUsd: z.number().min(0).max(10_000),
+            }),
+          )
+          .optional(),
         preset: z.enum(['10m', 'today', 'week', '30d', 'custom']).optional(),
         startMs: z.number().optional(),
         endMs: z.number().optional(),
@@ -313,6 +325,7 @@ export async function startServer(): Promise<void> {
         inlineDisplayMode: args?.inlineDisplayMode,
         lowQuotaThreshold: args?.lowQuotaThreshold,
         locale: args?.locale,
+        customModelRates: args?.customModelRates,
       });
       const payload = await service.buildDashboard({
         preset: args?.preset ?? 'today',

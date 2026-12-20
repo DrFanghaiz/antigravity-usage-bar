@@ -240,6 +240,7 @@ export function aggregateRecords(
       inputTokens: 0,
       cacheReadTokens: 0,
       outputTokens: 0,
+      thinkingTokens: 0,
       totalTokens: 0,
       requestCount: 0,
       pricedRequestCount: 0,
@@ -270,6 +271,7 @@ export function aggregateRecords(
       rec.cacheReadTokens,
       rec.outputTokens,
       customRates,
+      rec.modelSlug,
     );
 
     const modelKey = canonicalModelDisplayKey(rec.model);
@@ -277,6 +279,7 @@ export function aggregateRecords(
     if (!mEntry) {
       mEntry = {
         model: rec.model,
+        ...(rec.modelSlug ? { modelSlug: rec.modelSlug } : {}),
         requestCount: 0,
         inputTokens: 0,
         cacheReadTokens: 0,
@@ -292,7 +295,10 @@ export function aggregateRecords(
       modelLatestTs.set(modelKey, rec.timestampMs);
     } else if (rec.timestampMs > (modelLatestTs.get(modelKey) ?? -Infinity)) {
       mEntry.model = rec.model;
+      if (rec.modelSlug) mEntry.modelSlug = rec.modelSlug;
       modelLatestTs.set(modelKey, rec.timestampMs);
+    } else if (!mEntry.modelSlug && rec.modelSlug) {
+      mEntry.modelSlug = rec.modelSlug;
     }
 
     mEntry.requestCount += 1;
@@ -317,6 +323,7 @@ export function aggregateRecords(
         dayBucket.inputTokens += rec.inputTokens;
         dayBucket.cacheReadTokens += rec.cacheReadTokens;
         dayBucket.outputTokens += rec.outputTokens;
+        dayBucket.thinkingTokens = (dayBucket.thinkingTokens ?? 0) + rec.thinkingTokens;
         dayBucket.totalTokens += rec.totalTokens;
         dayBucket.requestCount = (dayBucket.requestCount ?? 0) + 1;
         if (eq) {
@@ -671,9 +678,11 @@ export class LocalUsageReader {
           const totalTokens = inputTokens + cacheReadTokens + outputTokens;
 
           const modelEnum = protoFirstNumber(chat, 3, 0);
+          const rawDisplay = protoString(chat, 21);
+          const rawSlug = protoString(chat, 19);
           const modelName =
-            protoString(chat, 21) ||
-            protoString(chat, 19) ||
+            rawDisplay ||
+            rawSlug ||
             KNOWN_MODEL_ENUMS.get(modelEnum) ||
             (modelEnum ? `model-${modelEnum}` : '');
 
@@ -703,6 +712,7 @@ export class LocalUsageReader {
             stepIndex,
             timestampMs,
             model: modelName || 'unknown',
+            ...(rawSlug ? { modelSlug: rawSlug } : {}),
             inputTokens,
             cacheReadTokens,
             outputTokens,
@@ -1008,7 +1018,10 @@ export class LocalUsageReader {
       }
       for (const bucket of agg.dailyBuckets) {
         const dayRecs = recordsByDay.get(bucket.dateKey) ?? [];
-        const dayModels = dayRecs.length > 0 ? aggregateRecords(dayRecs, [], customRates).models : [];
+        const dayAgg = dayRecs.length > 0 ? aggregateRecords(dayRecs, [], customRates) : null;
+        const dayModels = dayAgg ? dayAgg.models : [];
+        bucket.models = dayModels;
+        bucket.thinkingTokens = dayAgg ? dayAgg.thinkingTokens : 0;
         bucket.estimate5h = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, '5h', dayRecs.length > 0, calibration5hFactor, poolCalibration, modelCalibration);
         bucket.estimateWeekly = estimateQuotaUsage(dayModels, benchmarkEntries, planKey, 'weekly', dayRecs.length > 0, calibrationWeeklyFactor, poolCalibration, modelCalibration);
       }
@@ -1067,7 +1080,7 @@ export class LocalUsageReader {
         if (!hb) continue;
         hb.requestCount += 1;
         hb.totalTokens += rec.totalTokens;
-        const eq = calculateApiEquivalentUsd(rec.model, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens, customRates);
+        const eq = calculateApiEquivalentUsd(rec.model, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens, customRates, rec.modelSlug);
         if (eq) {
           hb.apiEquivalentUsd += eq.usd;
         }
@@ -1102,7 +1115,7 @@ export class LocalUsageReader {
     const convTitles = this.loadConversationTitles(DatabaseSync);
     const topConversations: ConversationRankItem[] = Array.from(byRootConv.entries())
       .sort(([, a], [, b]) => b.totalTokens - a.totalTokens || b.lastActivityMs - a.lastActivityMs)
-      .slice(0, 8)
+      .slice(0, 50)
       .map(([conversationId, entry]) => {
         const convAgg = aggregateRecords(entry.recs, [], customRates);
         return {
@@ -1231,6 +1244,7 @@ export class LocalUsageReader {
         inputTokens: 0,
         cacheReadTokens: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         totalTokens: 0,
         apiEquivalentUsd: null,
         apiEquivalentStatus: 'unavailable',
@@ -1255,6 +1269,7 @@ export class LocalUsageReader {
         inputTokens: 0,
         cacheReadTokens: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         totalTokens: 0,
         apiEquivalentUsd: null,
         apiEquivalentStatus: 'unavailable',
@@ -1297,6 +1312,7 @@ export class LocalUsageReader {
       inputTokens: agg.inputTokens,
       cacheReadTokens: agg.cacheReadTokens,
       outputTokens: agg.outputTokens,
+      thinkingTokens: agg.thinkingTokens,
       totalTokens: agg.totalTokens,
       apiEquivalentUsd: agg.apiEquivalentUsd,
       apiEquivalentStatus: agg.apiEquivalentStatus,
@@ -1357,6 +1373,7 @@ export class LocalUsageReader {
         inputTokens: 0,
         cacheReadTokens: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         totalTokens: 0,
         apiEquivalentUsd: null,
         apiEquivalentStatus: 'unavailable',
@@ -1387,6 +1404,7 @@ export class LocalUsageReader {
         inputTokens: 0,
         cacheReadTokens: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         totalTokens: 0,
         apiEquivalentUsd: null,
         apiEquivalentStatus: 'unavailable',
@@ -1489,6 +1507,7 @@ export class LocalUsageReader {
         inputTokens: agg.inputTokens,
         cacheReadTokens: agg.cacheReadTokens,
         outputTokens: agg.outputTokens,
+        thinkingTokens: agg.thinkingTokens,
         totalTokens: agg.totalTokens,
         cacheHitPercent: agg.cacheHitPercent,
         subagentTokens: sub.tokens,

@@ -56,6 +56,33 @@ export class QuotaHistoryStore {
     return this.activeAccountHash;
   }
 
+  listAccountHashes(): string[] {
+    const hashes = new Set<string>();
+    if (this.activeAccountHash) hashes.add(this.activeAccountHash);
+    if (existsSync(this.baseDir)) {
+      try {
+        for (const entry of readdirSync(this.baseDir, { withFileTypes: true })) {
+          if (entry.isDirectory() && /^[a-f0-9]{8,64}$/i.test(entry.name)) {
+            hashes.add(entry.name);
+          }
+        }
+      } catch {
+        // Ignore unreadable history root
+      }
+    }
+    return Array.from(hashes);
+  }
+
+  hasOtherAccountOverlap(accountHash: string, startMs: number, endMs: number): boolean {
+    if (!accountHash || endMs <= startMs) return false;
+    for (const other of this.listAccountHashes()) {
+      if (other === accountHash) continue;
+      const { samples } = this.loadSamples(other, startMs, endMs);
+      if (samples.length > 0) return true;
+    }
+    return false;
+  }
+
   /**
    * Reconciles a live quota fetch against account isolation and stale-fallback rules.
    * Never leaks previous account's snapshot when the active account changes.

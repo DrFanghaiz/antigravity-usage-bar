@@ -83,6 +83,21 @@ test('parseUserStatusResponse recognizes versionless Gemini 4 codenames in group
     },
   });
   assert.equal(snapNoOrch.groups[0].label, 'Gemini 4 系列');
+
+  // Pool keys must remain identical when GetUserStatus omits "4" from Gemini 4 codenames
+  const snapVersioned = parseUserStatusResponse({
+    userStatus: {
+      email: 'vless@example.com',
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { label: 'Gemini 4 Neon (High)', modelId: 'gemini-4-neon-high', quotaInfo: { remainingFraction: 0.5 } },
+          { label: 'Gemini 4 Hydrogen (Medium)', modelId: 'gemini-4-hydrogen-medium', quotaInfo: { remainingFraction: 0.5 } },
+          { label: 'Gemini 4 Helium (XHigh)', modelId: 'gemini-4-helium-xhigh', quotaInfo: { remainingFraction: 0.5 } },
+        ],
+      },
+    },
+  });
+  assert.equal(snapVersioned.groups[0].key, snapNoOrch.groups[0].key);
 });
 
 test('fetchLiveQuota returns unavailable with Settings -> Models guidance when env missing or HTTP fails', async () => {

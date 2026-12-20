@@ -11,7 +11,7 @@ import type {
 } from '../shared/types.js';
 import { aggregateRecords, collectRangeRecords, type LocalUsageReader } from './localUsage.js';
 import { estimateQuotaUsage, type ModelCalibration, type PoolCalibration } from './modelDial.js';
-import { normalizeModelKey } from './pricing.js';
+import { resolveCanonicalModelKey } from './pricing.js';
 import { computeGroupDelta, type QuotaHistoryStore } from './quotaHistory.js';
 
 export interface CalibrationPoolSummary {
@@ -71,18 +71,18 @@ function filterModelsForPool(
 ): ModelUsageSummary[] {
   const lbl = groupLabel.toLowerCase();
   if (groupKey.startsWith('pool:gemini:')) {
-    const gemini = models.filter((m) => normalizeModelKey(m.model).startsWith('gemini-'));
+    const gemini = models.filter((m) => resolveCanonicalModelKey(m.model, m.modelSlug).startsWith('gemini-'));
     const labelHeavy = /\bcarbon\b|\bargon\b/.test(lbl) && !/\bneon\b|\bhydrogen\b/.test(lbl);
     const labelFlash = /\bflash\b/.test(lbl) && !/\bneon\b|\bhydrogen\b|\bpro\b|\bgemini 4\b/.test(lbl);
     if (labelHeavy) {
-      return gemini.filter((m) => isHeavyGeminiModel(normalizeModelKey(m.model)));
+      return gemini.filter((m) => isHeavyGeminiModel(resolveCanonicalModelKey(m.model, m.modelSlug)));
     }
     if (labelFlash) {
-      return gemini.filter((m) => isFlashGeminiModel(normalizeModelKey(m.model)));
+      return gemini.filter((m) => isFlashGeminiModel(resolveCanonicalModelKey(m.model, m.modelSlug)));
     }
     if (hasSeparateHeavyPool || hasSeparateFlashPool) {
       return gemini.filter((m) => {
-        const k = normalizeModelKey(m.model);
+        const k = resolveCanonicalModelKey(m.model, m.modelSlug);
         if (hasSeparateHeavyPool && isHeavyGeminiModel(k)) return false;
         if (hasSeparateFlashPool && isFlashGeminiModel(k)) return false;
         return true;
@@ -91,13 +91,13 @@ function filterModelsForPool(
     return gemini;
   }
   if (groupKey.includes('claude') || /\bclaude\b|\bopus\b|\bsonnet\b/.test(lbl)) {
-    return models.filter((m) => normalizeModelKey(m.model).includes('claude'));
+    return models.filter((m) => resolveCanonicalModelKey(m.model, m.modelSlug).includes('claude'));
   }
   if (groupKey.includes('gpt') || groupKey.includes('openai') || /\bgpt\b|\bo1\b|\bo3\b|\bo4\b/.test(lbl)) {
-    return models.filter((m) => /\bgpt\b|^o[134]-/.test(normalizeModelKey(m.model)));
+    return models.filter((m) => /\bgpt\b|^o[134]-/.test(resolveCanonicalModelKey(m.model, m.modelSlug)));
   }
   if (groupKey.includes('third')) {
-    return models.filter((m) => !normalizeModelKey(m.model).startsWith('gemini-'));
+    return models.filter((m) => !resolveCanonicalModelKey(m.model, m.modelSlug).startsWith('gemini-'));
   }
   return models;
 }
@@ -455,7 +455,12 @@ export class CalibrationEngine {
       queries.length > 0 ? localUsage.collectRecordsInRange(minQueryStartMs, maxQueryEndMs) : [];
     const modelsByRange = new Map<string, ModelUsageSummary[]>();
 
+    const hasMultipleAccounts = history.listAccountHashes().length > 1;
     for (const { groupKey, groupLabel, seg, winKind, queryStartMs, queryEndMs, quantStep } of queries) {
+      // Skip segments overlapping another account's activity since local conversation DBs are machine-wide.
+      if (hasMultipleAccounts && history.hasOtherAccountOverlap(accountHash, queryStartMs, queryEndMs)) {
+        continue;
+      }
       const rangeKey = `${queryStartMs}:${queryEndMs}`;
       let models = modelsByRange.get(rangeKey);
       if (!models) {
@@ -494,7 +499,7 @@ export class CalibrationEngine {
         if (single.status !== 'ok' || single.minPercent === null || single.maxPercent === null) continue;
         const mPred = (single.minPercent + single.maxPercent) / 2;
         if (mPred > 0) {
-          const mk = normalizeModelKey(pm.model);
+          const mk = resolveCanonicalModelKey(pm.model, pm.modelSlug);
           perModelBase.set(mk, (perModelBase.get(mk) ?? 0) + mPred);
         }
       }

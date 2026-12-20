@@ -23,7 +23,7 @@ import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
 import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.4.1';
+export const PLUGIN_VERSION = '2.42.0';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
 const DAY_MS = 86_400_000;
 
@@ -424,6 +424,7 @@ export class UsageCore {
       cdpAttached: cdpDiagnostics ? cdpDiagnostics.status === 'connected' : (this.cdpStatusProvider ? this.cdpStatusProvider() : undefined),
       cdpDiagnostics,
       weekComparison,
+      hasMultipleAccounts: this.history.listAccountHashes().length > 1,
     };
   }
 

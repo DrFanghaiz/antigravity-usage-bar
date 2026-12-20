@@ -88,9 +88,15 @@ function buildGroupLabel(models: QuotaModelItem[]): string {
   return `${baseNames[0]} / ${baseNames[1]} 等`;
 }
 
+function canonicalGroupModelName(m: QuotaModelItem): string {
+  const base = stripThinkingLevel(m.label).toLowerCase() || m.modelId.toLowerCase();
+  // Keep pool SHA-1 keys invariant if GetUserStatus omits "4" from Gemini 4 codenames.
+  return base.replace(/^gemini\s+(carbon|argon|neon|hydrogen|helium)\b/i, 'gemini 4 $1');
+}
+
 function buildStableGroupKey(family: string, models: QuotaModelItem[]): string {
   const bases = Array.from(
-    new Set(models.map((m) => stripThinkingLevel(m.label).toLowerCase() || m.modelId.toLowerCase())),
+    new Set(models.map(canonicalGroupModelName)),
   ).sort();
   if (bases.length === 0) return `pool:${family}:empty`;
   const digest = createHash('sha1').update(bases.join('|')).digest('hex').slice(0, 8);

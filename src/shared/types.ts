@@ -150,6 +150,7 @@ export interface UsageRecord {
   stepIndex: number | null;
   timestampMs: number;
   model: string;
+  modelSlug?: string;
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
@@ -159,6 +160,7 @@ export interface UsageRecord {
 
 export interface ModelUsageSummary {
   model: string;
+  modelSlug?: string;
   requestCount: number;
   inputTokens: number;
   cacheReadTokens: number;
@@ -176,11 +178,13 @@ export interface DailyUsageBucket {
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
   totalTokens: number;
   requestCount?: number;
   pricedRequestCount?: number;
   apiEquivalentUsd: number | null;
   isPartialPricing: boolean;
+  models?: ModelUsageSummary[];
   estimate5h?: QuotaEstimateResult;
   estimateWeekly?: QuotaEstimateResult;
 }
@@ -254,6 +258,7 @@ export interface ConversationUsageSummary {
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
   totalTokens: number;
   apiEquivalentUsd: number | null;
   apiEquivalentStatus: 'ok' | 'partial' | 'zero' | 'unavailable';
@@ -273,6 +278,7 @@ export interface TurnUsageSummary {
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
   totalTokens: number;
   cacheHitPercent?: number | null;
   subagentTokens?: number;
@@ -400,4 +406,5 @@ export interface UsageDashboardPayload {
   cdpAttached?: boolean;
   cdpDiagnostics?: CdpDiagnostics;
   weekComparison?: PeriodComparison;
+  hasMultipleAccounts?: boolean;
 }

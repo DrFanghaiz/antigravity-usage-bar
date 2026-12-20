@@ -322,6 +322,13 @@ const CSS_TEXT = `
   width:5px;height:5px;border-radius:50%;background:var(--primary,#0071E3);
   display:inline-block;flex:none;animation:ab-pulse 1.6s ease-in-out infinite;
 }
+.ab-ctx-alert-badge{
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  width:13px;height:13px;border-radius:50%;font-size:9.5px;font-weight:700;line-height:1;
+  background:rgba(255,159,10,.18);color:light-dark(#B25000,#FF9F0A);
+  border:0.5px solid rgba(217,119,6,.38);
+}
+.ab-ctx-alert-badge[hidden]{display:none}
 @keyframes ab-pulse{0%,100%{opacity:.9;transform:scale(1)}50%{opacity:.35;transform:scale(.82)}}
 .${TURN_CLASS}-toolbar{
   padding:2.5px 7px;margin-left:2px;user-select:none;
@@ -503,6 +510,21 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     pageHostEl.setAttribute('data-open', '1');
   }
 
+  function detectHostTheme(): 'dark' | 'light' {
+    const html = document.documentElement;
+    const body = document.body;
+    const attr = html.getAttribute('data-theme') || body?.getAttribute('data-theme');
+    if (attr === 'dark' || html.classList.contains('dark') || body?.classList.contains('dark')) return 'dark';
+    if (attr === 'light' || html.classList.contains('light') || body?.classList.contains('light')) return 'light';
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+
+  function syncIframeTheme(): void {
+    const frame = pageHostEl?.querySelector<HTMLIFrameElement>('iframe');
+    if (!frame?.contentWindow) return;
+    frame.contentWindow.postMessage({ type: 'antibar:set-theme', theme: detectHostTheme() }, '*');
+  }
+
   async function toggleUsagePage(
     forceState?: boolean,
     targetTab?: 'overview' | 'details' | 'settings',
@@ -535,8 +557,13 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
           }
         }
         pageHostEl.innerHTML = `<div class="ab-page-titlebar" aria-hidden="true"></div><div class="ab-page-body"><div class="ab-page-frame-wrap"><iframe title="Usage Bar" data-ab-base-url="${esc(state.webUiUrl)}" src="${esc(frameUrl)}"></iframe></div></div>`;
-      } else if (targetTab) {
-        existingFrame.contentWindow?.postMessage({ type: 'antibar:set-tab', tab: targetTab }, '*');
+        const newFrame = pageHostEl.querySelector<HTMLIFrameElement>('iframe');
+        newFrame?.addEventListener('load', syncIframeTheme);
+      } else {
+        if (targetTab) {
+          existingFrame.contentWindow?.postMessage({ type: 'antibar:set-tab', tab: targetTab }, '*');
+        }
+        syncIframeTheme();
       }
     }
     layoutPageHost();
@@ -933,7 +960,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       pill.className = 'ab-conv-pill';
       pill.setAttribute('aria-haspopup', 'dialog');
       pill.setAttribute('aria-controls', CONV_POP_ID);
-      pill.innerHTML = `<span class="ab-conv-dot" aria-hidden="true"></span><span class="ab-conv-val">…</span>`;
+      pill.innerHTML = `<span class="ab-conv-dot" aria-hidden="true"></span><span class="ab-conv-val">…</span><span class="ab-ctx-alert-badge" hidden aria-hidden="true">!</span>`;
       pill.addEventListener('click', (e) => {
         e.stopPropagation();
         state.convOpen = !state.convOpen;
@@ -952,6 +979,15 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
 
     const pill = wrap.querySelector<HTMLButtonElement>('.ab-conv-pill')!;
     const valSpan = pill.querySelector<HTMLElement>('.ab-conv-val')!;
+    let alertBadge = pill.querySelector<HTMLElement>('.ab-ctx-alert-badge');
+    if (!alertBadge) {
+      alertBadge = document.createElement('span');
+      alertBadge.className = 'ab-ctx-alert-badge';
+      alertBadge.setAttribute('aria-hidden', 'true');
+      alertBadge.textContent = '!';
+      alertBadge.hidden = true;
+      pill.append(alertBadge);
+    }
     const cs = state.convSummary;
     const l = loc();
     pill.setAttribute('aria-expanded', String(state.convOpen));
@@ -967,9 +1003,16 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       const est5h = cs.estimate5h ?? cs.estimate;
       const estWeekly = cs.estimateWeekly ?? cs.estimate;
       valSpan.textContent = formatInlineEstimate(mode, est5h, estWeekly, l, cs.totalTokens, cs.apiEquivalentUsd);
-      pill.title = `${t(l, 'convEstTitle')} | ${t(l, 'win5h')}: ${fmtEstimate(est5h, true, l)} | ${t(l, 'winWeekly')}: ${fmtEstimate(estWeekly, true, l)} | Token: ${fmtCompactTokens(cs.totalTokens, l)}`;
+      const alertTip =
+        cs.contextAlert === 'high_turn_burn' || cs.contextAlert === 'low_cache_hit'
+          ? t(l, cs.contextAlert === 'high_turn_burn' ? 'ctxHighBurnTip' : 'ctxLowCacheTip')
+          : '';
+      alertBadge.hidden = !alertTip;
+      alertBadge.title = alertTip;
+      pill.title = `${t(l, 'convEstTitle')} | ${t(l, 'win5h')}: ${fmtEstimate(est5h, true, l)} | ${t(l, 'winWeekly')}: ${fmtEstimate(estWeekly, true, l)} | Token: ${fmtCompactTokens(cs.totalTokens, l)}${alertTip ? `\n⚠ ${alertTip}` : ''}`;
     } else {
       valSpan.textContent = '…';
+      alertBadge.hidden = true;
       pill.title = t(l, 'convEstTitle');
     }
 
@@ -1004,6 +1047,12 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         cs.contextAlert === 'high_turn_burn' || cs.contextAlert === 'low_cache_hit'
           ? `<div class="ab-pop-alert">${esc(t(l, cs.contextAlert === 'high_turn_burn' ? 'ctxHighBurnTip' : 'ctxLowCacheTip'))}</div>`
           : '';
+      const convThink = cs.thinkingTokens ?? 0;
+      const convThinkPct = convThink > 0 && cs.outputTokens > 0 ? Math.min(100, Math.round((convThink / cs.outputTokens) * 100)) : null;
+      const convThinkRow =
+        convThink > 0
+          ? `<div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'thinkingLabel'))}</span><span class="ab-pop-v">${esc(fmtCompactTokens(convThink, l))}${convThinkPct !== null ? ` (${convThinkPct}%)` : ''}</span></div>`
+          : '';
       convPopEl.innerHTML = `
         <div class="ab-pop-head">
           <span class="ab-pop-title">${esc(t(l, 'convEstTitle'))}${isIncomplete ? `<span class="ab-pop-tag">${esc(t(l, 'partialTag'))}</span>` : ''}</span>
@@ -1025,6 +1074,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         </div>
         <div class="ab-pop-sep">
           <div class="ab-pop-row"><span class="ab-pop-k">Token</span><span class="ab-pop-v">${esc(fmtCompactTokens(cs.totalTokens, l))}</span></div>
+          ${convThinkRow}
           <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colApi'))}</span><span class="ab-pop-v">${esc(fmtUsd(cs.apiEquivalentUsd, cs.apiEquivalentStatus, l))}</span></div>
           <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colReq'))}</span><span class="ab-pop-v">${cs.requestCount}</span></div>
         </div>
@@ -1085,6 +1135,13 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         ? `<div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'subagentShareLabel'))}</span><span class="ab-pop-v">${Math.min(100, (subToks / tu.totalTokens) * 100).toFixed(0)}% (${esc(fmtCompactTokens(subToks, l))} / ${tu.subagentRequests ?? 0})</span></div>`
         : '';
 
+    const turnThink = tu.thinkingTokens ?? 0;
+    const turnThinkPct = turnThink > 0 && tu.outputTokens > 0 ? Math.min(100, Math.round((turnThink / tu.outputTokens) * 100)) : null;
+    const turnThinkRow =
+      turnThink > 0
+        ? `<div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'thinkingLabel'))}</span><span class="ab-pop-v">${esc(fmtCompactTokens(turnThink, l))}${turnThinkPct !== null ? ` (${turnThinkPct}%)` : ''}</span></div>`
+        : '';
+
     const turnAlertHtml =
       tu.contextAlert === 'high_turn_burn' || tu.contextAlert === 'low_cache_hit'
         ? `<div class="ab-pop-alert">${esc(t(l, tu.contextAlert === 'high_turn_burn' ? 'ctxHighBurnTip' : 'ctxLowCacheTip'))}</div>`
@@ -1112,6 +1169,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       </div>
       <div class="ab-pop-sep">
         <div class="ab-pop-row"><span class="ab-pop-k">Token</span><span class="ab-pop-v">${esc(fmtCompactTokens(tu.totalTokens, l))}</span></div>
+        ${turnThinkRow}
         ${cacheRow}
         <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colApi'))}</span><span class="ab-pop-v">${esc(fmtUsd(tu.apiEquivalentUsd, tu.apiEquivalentStatus, l))}</span></div>
         <div class="ab-pop-row"><span class="ab-pop-k">${esc(t(l, 'colReq'))}</span><span class="ab-pop-v">${tu.requestCount}</span></div>
@@ -1279,16 +1337,21 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       const expanded = String(state.turnPopIdx === turnIndex);
       if (label.dataset.abTurn !== String(turnIndex)) label.dataset.abTurn = String(turnIndex);
       if (label.getAttribute('aria-expanded') !== expanded) label.setAttribute('aria-expanded', expanded);
+      const turnAlertTip =
+        tu.contextAlert === 'high_turn_burn' || tu.contextAlert === 'low_cache_hit'
+          ? t(l, tu.contextAlert === 'high_turn_burn' ? 'ctxHighBurnTip' : 'ctxLowCacheTip')
+          : '';
+      if (turnAlertTip) {
+        title = `${title}\n⚠ ${turnAlertTip}`;
+      }
       const wantLiveDot = Boolean(running && !toolbarRow);
-      const existingDot = label.querySelector<HTMLElement>('.ab-turn-live-dot');
-      if (wantLiveDot) {
-        if (!existingDot || label.dataset.abText !== text) {
-          label.dataset.abText = text;
-          label.innerHTML = `<span class="ab-turn-live-dot" aria-hidden="true"></span><span>${esc(text)}</span>`;
-        }
-      } else {
-        if (existingDot || label.textContent !== text) {
-          label.dataset.abText = text;
+      const wantAlertBadge = Boolean(turnAlertTip);
+      const sig = `${wantLiveDot ? '1' : '0'}|${wantAlertBadge ? '1' : '0'}|${text}`;
+      if (label.dataset.abText !== sig) {
+        label.dataset.abText = sig;
+        if (wantLiveDot || wantAlertBadge) {
+          label.innerHTML = `${wantLiveDot ? '<span class="ab-turn-live-dot" aria-hidden="true"></span>' : ''}<span>${esc(text)}</span>${wantAlertBadge ? '<span class="ab-ctx-alert-badge" aria-hidden="true">!</span>' : ''}`;
+        } else {
           label.textContent = text;
         }
       }
@@ -1441,6 +1504,15 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     }
   });
   observer.observe(document.body, { childList: true, subtree: true });
+  const themeObserver = new MutationObserver(() => {
+    if (state.pageOpen) syncIframeTheme();
+  });
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+  const darkMediaQuery = window.matchMedia?.('(prefers-color-scheme: dark)');
+  const onMediaThemeChange = () => {
+    if (state.pageOpen) syncIframeTheme();
+  };
+  darkMediaQuery?.addEventListener?.('change', onMediaThemeChange);
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('hashchange', scheduleScan);
 
@@ -1509,6 +1581,8 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
   window.__antibarCleanup = () => {
     disposed = true;
     observer.disconnect();
+    themeObserver.disconnect();
+    darkMediaQuery?.removeEventListener?.('change', onMediaThemeChange);
     clearInterval(sidebarTimer);
     clearInterval(conversationTimer);
     clearTimeout(scanTimer);

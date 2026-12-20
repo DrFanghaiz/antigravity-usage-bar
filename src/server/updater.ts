@@ -79,7 +79,7 @@ export function parseGitHubReleasePayload(raw: unknown, currentVersion: string):
   };
   const tag = typeof obj.tag_name === 'string' ? obj.tag_name.trim() : '';
   const latestVersion = normalizeVersion(tag);
-  if (!latestVersion || !/^\d+\.\d+\.\d+/.test(latestVersion)) {
+  if (!latestVersion || !/^\d+(?:\.\d+){2,}(?:[-+][\w.-]+)?$/.test(latestVersion)) {
     throw new Error('GitHub Release 缺少有效版本号');
   }
 
@@ -157,6 +157,8 @@ export class UpdateManager {
   private readonly statePath: string;
   private readonly currentVersion: string;
   private state: UpdateStateSnapshot;
+  private lastChecksumUrl: string | null = null;
+  private lastExpectedSha256: string | null = null;
   private checkInFlight: Promise<UpdateStateSnapshot> | null = null;
 
   constructor(dataDir: string, currentVersion: string) {
@@ -250,6 +252,8 @@ export class UpdateManager {
           if (res.ok) {
             const json: unknown = await res.json();
             const parsed = parseGitHubReleasePayload(json, this.currentVersion);
+            this.lastChecksumUrl = parsed.checksumUrl;
+            this.lastExpectedSha256 = parsed.expectedSha256;
             this.state = {
               status: parsed.hasUpdate ? 'update_available' : 'up_to_date',
               currentVersion: this.currentVersion,
@@ -272,7 +276,7 @@ export class UpdateManager {
             redirect: 'follow',
             signal: controller.signal,
           });
-          const tagMatch = htmlRes.url?.match(/\/releases\/tag\/v?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/i);
+          const tagMatch = htmlRes.url?.match(/\/releases\/tag\/v?(\d+(?:\.\d+){2,}(?:[-+][\w.-]+)?)/i);
           if (!tagMatch) {
             throw new Error(`GitHub HTTP ${res.status}`);
           }
@@ -280,6 +284,8 @@ export class UpdateManager {
           const hasUpdate = compareVersions(latestVersion, this.currentVersion) > 0;
           const assetName = `antigravity-usage-bar-v${latestVersion}.zip`;
           const assetUrl = `https://github.com/${GITHUB_REPO}/releases/download/v${latestVersion}/${assetName}`;
+          this.lastChecksumUrl = `https://github.com/${GITHUB_REPO}/releases/download/v${latestVersion}/checksums.txt`;
+          this.lastExpectedSha256 = null;
           this.state = {
             status: hasUpdate ? 'update_available' : 'up_to_date',
             currentVersion: this.currentVersion,
@@ -367,36 +373,30 @@ export class UpdateManager {
         }
         buf = Buffer.from(ab);
 
-        // Fetch release metadata / checksums if available to verify SHA-256 before unpacking
-        try {
-          const apiRes = await fetchImpl(RELEASES_API_URL, {
-            headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'antigravity-usage-bar' },
+        // Verify SHA-256 using metadata already captured by checkIfNeeded (single API call, fail-closed)
+        checksumHex = this.lastExpectedSha256;
+        if (!checksumHex && this.lastChecksumUrl && isAllowedGitHubUrl(this.lastChecksumUrl)) {
+          const chkRes = await fetchImpl(this.lastChecksumUrl, {
+            headers: { 'User-Agent': 'antigravity-usage-bar' },
+            redirect: 'follow',
             signal: controller.signal,
           });
-          if (apiRes.ok) {
-            const parsedMeta = parseGitHubReleasePayload(await apiRes.json(), this.currentVersion);
-            if (parsedMeta.expectedSha256) {
-              checksumHex = parsedMeta.expectedSha256;
-            }
-            if (!checksumHex && parsedMeta.checksumUrl && isAllowedGitHubUrl(parsedMeta.checksumUrl)) {
-              const chkRes = await fetchImpl(parsedMeta.checksumUrl, {
-                headers: { 'User-Agent': 'antigravity-usage-bar' },
-                redirect: 'follow',
-                signal: controller.signal,
-              });
-              if (chkRes.ok && (!chkRes.url || isAllowedGitHubUrl(chkRes.url))) {
-                checksumHex = parseChecksumText(await chkRes.text(), latest.assetName ?? '');
-              }
-            }
+          if (!chkRes.ok) {
+            throw new Error(`获取 SHA-256 校验文件失败 (HTTP ${chkRes.status})，已中止更新`);
           }
-        } catch {
-          // Optional checksum fetch fallback
+          if (chkRes.url && !isAllowedGitHubUrl(chkRes.url)) {
+            throw new Error('校验文件重定向到了未授权域名');
+          }
+          checksumHex = parseChecksumText(await chkRes.text(), latest.assetName ?? '');
         }
       } finally {
         clearTimeout(timer);
       }
 
-      if (checksumHex && !verifyBufferSha256(buf, checksumHex)) {
+      if (!checksumHex) {
+        throw new Error('未获取到有效 SHA-256 校验值，已中止更新（请前往 Releases 页面手动校验安装）');
+      }
+      if (!verifyBufferSha256(buf, checksumHex)) {
         throw new Error('安装包 SHA-256 校验失败，已中止更新');
       }
 

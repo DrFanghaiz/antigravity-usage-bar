@@ -7,7 +7,7 @@ import test from 'node:test';
 import { CalibrationEngine } from '../.test-dist/server/calibration.js';
 import { hashAccountEmail } from '../.test-dist/server/quotaClient.js';
 import { QuotaHistoryStore } from '../.test-dist/server/quotaHistory.js';
-import { calculateApiEquivalentUsd, normalizeModelKey } from '../.test-dist/server/pricing.js';
+import { calculateApiEquivalentUsd, normalizeModelKey, resolveCanonicalModelKey } from '../.test-dist/server/pricing.js';
 import { LocalUsageReader, aggregateRecords } from '../.test-dist/server/localUsage.js';
 import {
   estimateQuotaUsage,
@@ -52,21 +52,25 @@ function buildStepMetadata(ms, stepUsage = null) {
   return Buffer.concat(parts);
 }
 
-function buildGenMetadata({ stepIdx, modelName, input, cache, output, requestId }) {
-  const usage = Buffer.concat([
+function buildGenMetadata({ stepIdx, modelName, modelSlug = '', input, cache, output, thinking = 0, requestId }) {
+  const usageParts = [
     fieldVarint(2, input),
     fieldVarint(3, output),
     fieldVarint(5, cache),
-  ]);
+  ];
+  if (thinking > 0) usageParts.push(fieldVarint(9, thinking));
+  const usage = Buffer.concat(usageParts);
   const reqEntry = Buffer.concat([
     fieldBytes(1, Buffer.from('request_id')),
     fieldBytes(2, Buffer.from(requestId)),
   ]);
-  const chat = Buffer.concat([
+  const chatParts = [
     fieldBytes(4, usage),
     fieldBytes(20, reqEntry),
     fieldBytes(21, Buffer.from(modelName)),
-  ]);
+  ];
+  if (modelSlug) chatParts.push(fieldBytes(19, Buffer.from(modelSlug)));
+  const chat = Buffer.concat(chatParts);
   return Buffer.concat([fieldBytes(1, chat), fieldVarint(2, stepIdx)]);
 }
 
@@ -1102,6 +1106,115 @@ test('normalizeModelKey, pricing, ModelDial, and LocalUsageReader handle version
     assert.ok(enumNames.has('Claude Sonnet 5.5 (Medium)'));
     assert.ok(enumNames.has('Gemini 4 Carbon (Low)'));
     assert.ok(enumNames.has('Gemini 4 Neon (Low)'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('modelSlug fallback, thinkingTokens propagation, per-day models, and multi-account calibration overlap guard work end-to-end', () => {
+  // 1) resolveCanonicalModelKey uses field 19 slug when display name is renamed / unknown
+  assert.equal(resolveCanonicalModelKey('Gemini Next Codename (XHigh)', 'gemini-4-neon'), 'gemini-4-neon');
+  assert.equal(resolveCanonicalModelKey('Gemini 3.8 Flash (High)', 'gemini-3.8-flash-n'), 'gemini-3-8-flash');
+  const slugPriced = calculateApiEquivalentUsd('Gemini Next Codename (XHigh)', 1_000_000, 0, 100_000, undefined, 'gemini-4-neon');
+  assert.ok(slugPriced);
+  assert.equal(Number(slugPriced.usd.toFixed(4)), 4.5);
+
+  const root = mkdtempSync(join(tmpdir(), 'antibar-sec12-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const convDir = join(appDir, 'conversations');
+    const histDir = join(root, 'history');
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(histDir, { recursive: true });
+
+    const day1 = Date.UTC(2026, 11, 18, 10, 0, 0);
+    const day2 = Date.UTC(2026, 11, 19, 10, 0, 0);
+    const db = new DatabaseSync(join(convDir, 'conv-slug.db'));
+    db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);');
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    db.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run('conv-slug', 'conv-slug');
+
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(0, 14, buildStepMetadata(day1));
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(1, 15, buildStepMetadata(day1 + 5 * 60_000));
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+      1,
+      buildGenMetadata({
+        stepIdx: 1,
+        modelName: 'Gemini Renamed Beta (XHigh)',
+        modelSlug: 'gemini-4-neon',
+        input: 1_500_000,
+        cache: 0,
+        output: 100_000,
+        thinking: 70_000,
+        requestId: 'slug-day1',
+      }),
+    );
+
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(2, 14, buildStepMetadata(day2));
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(3, 15, buildStepMetadata(day2 + 5 * 60_000));
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+      2,
+      buildGenMetadata({
+        stepIdx: 3,
+        modelName: 'Gemini Helium (XHigh)',
+        modelSlug: 'gemini-4-helium',
+        input: 1_000_000,
+        cache: 0,
+        output: 50_000,
+        thinking: 30_000,
+        requestId: 'slug-day2',
+      }),
+    );
+    db.close();
+
+    const reader = new LocalUsageReader(appDir);
+    const bundle = reader.summarizeConversationBundle('conv-slug', [], FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both', 1, 1, true);
+    assert.equal(bundle.conversation.thinkingTokens, 100_000);
+    assert.equal(bundle.turns[0].thinkingTokens, 70_000);
+    assert.equal(bundle.turns[1].thinkingTokens, 30_000);
+    // Renamed display label priced & benchmarked via modelSlug ('gemini-4-neon')!
+    assert.equal(bundle.turns[0].apiEquivalentStatus, 'ok');
+    assert.equal(bundle.turns[0].estimate5h.status, 'ok');
+    assert.equal(bundle.turns[0].estimate5h.isIndirect, false);
+
+    // Per-day models & thinkingTokens populated on multi-day range
+    const range = reader.summarizeRange('custom', day1 - 3600_000, day2 + 3600_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
+    const activeDays = range.dailyBuckets.filter((b) => b.totalTokens > 0);
+    assert.equal(activeDays.length, 2);
+    assert.equal(activeDays[0].models?.length, 1);
+    assert.equal(activeDays[0].models?.[0].model, 'Gemini Renamed Beta (XHigh)');
+    assert.equal(activeDays[0].thinkingTokens, 70_000);
+    assert.equal(activeDays[1].models?.length, 1);
+    assert.equal(activeDays[1].models?.[0].model, 'Gemini Helium (XHigh)');
+    assert.equal(activeDays[1].thinkingTokens, 30_000);
+
+    // Multi-account calibration overlap guard excludes segments overlapping another account
+    const history = new QuotaHistoryStore(histDir, 1);
+    const hashA = hashAccountEmail('acctA@example.com');
+    const hashB = hashAccountEmail('acctB@example.com');
+    const mkSnap = (email, hash, tsMs, rem, resetMs) => ({
+      status: 'ok',
+      fetchedAtMs: tsMs,
+      lastSuccessAtMs: tsMs,
+      source: 'test',
+      errorMessage: null,
+      guidance: null,
+      accountChanged: false,
+      account: { accountHash: hash, email, name: email, planName: 'Pro', tierName: 'Pro', availablePromptCredits: 100, availableFlowCredits: 100 },
+      groups: [{ key: 'pool:gemini:test', label: 'Gemini 4', remainingFraction: rem / 100, remainingPercent: rem, resetTimeIso: new Date(resetMs).toISOString(), resetTimeMs: resetMs, models: [] }],
+    });
+    const reset1 = day1 + 5 * 3600_000;
+    history.reconcileFetch(mkSnap('acctA@example.com', hashA, day1, 100, reset1));
+    // Account B overlaps right in the middle of Account A's segment!
+    history.reconcileFetch(mkSnap('acctB@example.com', hashB, day1 + 6 * 60_000, 95, reset1));
+    history.reconcileFetch(mkSnap('acctA@example.com', hashA, day1 + 15 * 60_000, 80, reset1));
+    assert.equal(history.listAccountHashes().length, 2);
+    assert.equal(history.hasOtherAccountOverlap(hashA, day1, day1 + 15 * 60_000), true);
+
+    const cal = new CalibrationEngine();
+    const calRes = cal.computeForAccount(hashA, 'pro', history, reader, FALLBACK_MODELDIAL_ENTRIES, day1 + 30 * 60_000, 0);
+    assert.equal(calRes.segmentCount, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

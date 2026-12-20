@@ -8,7 +8,7 @@ import type {
   QuotaEstimateResult,
   QuotaWindowKind,
 } from '../shared/types.js';
-import { normalizeModelKey } from './pricing.js';
+import { normalizeModelKey, resolveCanonicalModelKey } from './pricing.js';
 
 export const MODELDIAL_SUBSCRIPTIONS_URL = 'https://modeldial.com/subscriptions?period=week&view=insights';
 const MODELDIAL_SNAPSHOT_DATE = '2026-12-18';
@@ -543,7 +543,7 @@ export function estimateQuotaUsage(
 
   for (const m of models) {
     if (m.totalTokens <= 0) continue;
-    const key = normalizeModelKey(m.model);
+    const key = resolveCanonicalModelKey(m.model, m.modelSlug);
     const directEntry = entryMap.get(key);
     const direct = directEntry ? entryForWindow(directEntry, windowKind) : { tokens: null, apiUsd: null };
     const isGooglePool = key.startsWith('gemini-');
