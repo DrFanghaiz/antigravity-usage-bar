@@ -4,12 +4,12 @@
 
 # Antigravity Usage Bar
 
-**面向 Windows 版 Google Antigravity（2.0+ / 2.42.0）的原生级额度监控、消耗归因与本机估算插件**
+**面向 Windows 版 Google Antigravity（2.0+ / 2.43.1）的原生级额度监控、消耗归因与本机估算插件**
 
 <p align="center">
   <a href="https://github.com/DrFanghaiz/antigravity-usage-bar/releases"><img height="20" src="https://img.shields.io/github/v/release/DrFanghaiz/antigravity-usage-bar?style=flat-square&color=2f75c3&label=Release" alt="Release" /></a>&nbsp;
   <a href="https://github.com/DrFanghaiz/antigravity-usage-bar/releases"><img height="20" src="https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square" alt="Platform Windows" /></a>&nbsp;
-  <a href="https://github.com/DrFanghaiz/antigravity-usage-bar"><img height="20" src="https://img.shields.io/badge/Antigravity-2.42.0-181a1f?style=flat-square" alt="Antigravity 2.42.0" /></a>&nbsp;
+  <a href="https://github.com/DrFanghaiz/antigravity-usage-bar"><img height="20" src="https://img.shields.io/badge/Antigravity-2.43.1-181a1f?style=flat-square" alt="Antigravity 2.43.1" /></a>&nbsp;
   <a href="https://nodejs.org/"><img height="20" src="https://img.shields.io/badge/Node-%3E%3D22.13-339933?style=flat-square" alt="Node >= 22.13" /></a>&nbsp;
   <a href="package.json"><img height="20" src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=flat-square" alt="TypeScript Strict" /></a>&nbsp;
   <a href="#隐私与安全"><img height="20" src="https://img.shields.io/badge/Privacy-Local%20Read--Only-16a34a?style=flat-square" alt="Local Read-Only" /></a>
@@ -53,7 +53,7 @@
 
 ## 看板预览
 
-> 下方截图均随系统 / GitHub 浅深色主题自动切换，展示 `v2.42.0` 全功能看板真实界面：
+> 下方截图均随系统 / GitHub 浅深色主题自动切换，展示 `v2.43.1` 全功能看板真实界面：
 
 <p align="center">
   <strong>概览看板（双 5h / 周额度 · Thinking Tokens · 周环比 · 32 周热力图）</strong>
@@ -102,7 +102,7 @@
 <details>
 <summary><strong>方式 B：手动下载离线 ZIP 安装（推荐人工操作，无需 Node 构建）</strong></summary>
 
-1. 前往 [GitHub Releases](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) 下载最新版 **`antigravity-usage-bar-v2.42.0.zip`**（可对照同 Release 附带的 `checksums.txt` 核验 SHA-256）。
+1. 前往 [GitHub Releases](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) 下载最新版 **`antigravity-usage-bar-v2.43.1.zip`**（可对照同 Release 附带的 `checksums.txt` 核验 SHA-256）。
 2. 将压缩包完整解压至以下目录（若目录已存在可直接覆盖）：
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\

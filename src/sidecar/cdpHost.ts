@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { posix, win32 } from 'node:path';
+import { isNavigableConversationId } from '../shared/conversationId.js';
 import type {
   AntigravityPlanKey,
   CdpDiagnostics,
@@ -26,18 +28,56 @@ interface CdpSession {
   close: () => void;
 }
 
-function readDevToolsPortFile(): number | null {
-  const appData = process.env.APPDATA;
-  if (!appData) return null;
-  const portFile = join(appData, 'Antigravity', 'DevToolsActivePort');
-  if (!existsSync(portFile)) return null;
-  try {
-    const firstLine = readFileSync(portFile, 'utf8').split(/\r?\n/)[0]?.trim();
-    const port = Number(firstLine);
-    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
-  } catch {
-    return null;
+export interface DevToolsPortEnvOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  home?: string;
+}
+
+export function resolveDevToolsPortFileCandidates(options: DevToolsPortEnvOptions = {}): string[] {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? homedir();
+  const pathMod = platform === 'win32' ? win32 : posix;
+  const out: string[] = [];
+  const pushUnique = (candidate: string | null | undefined) => {
+    const trimmed = candidate?.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+
+  pushUnique(env.ANTIGRAVITY_CDP_PORT_FILE);
+  pushUnique(env.AGY_BROWSER_ACTIVE_PORT_FILE);
+
+  const customUserData = env.ANTIGRAVITY_USER_DATA_DIR?.trim();
+  if (customUserData) {
+    pushUnique(pathMod.join(customUserData, 'DevToolsActivePort'));
   }
+
+  if (platform === 'win32') {
+    const appData = env.APPDATA?.trim() || (home ? win32.join(home, 'AppData', 'Roaming') : '');
+    if (appData) pushUnique(win32.join(appData, 'Antigravity', 'DevToolsActivePort'));
+  } else if (platform === 'darwin') {
+    if (home) pushUnique(posix.join(home, 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'));
+  } else {
+    const xdg = env.XDG_CONFIG_HOME?.trim() || (home ? posix.join(home, '.config') : '');
+    if (xdg) pushUnique(posix.join(xdg, 'Antigravity', 'DevToolsActivePort'));
+  }
+
+  return out;
+}
+
+export function readDevToolsPortFile(options: DevToolsPortEnvOptions = {}): number | null {
+  for (const portFile of resolveDevToolsPortFileCandidates(options)) {
+    if (!existsSync(portFile)) continue;
+    try {
+      const firstLine = readFileSync(portFile, 'utf8').split(/\r?\n/)[0]?.trim();
+      const port = Number(firstLine);
+      if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
 }
 
 export function isHubPage(target: CdpTarget): boolean {
@@ -362,7 +402,7 @@ export function startCdpHost(
       }
     },
     navigateConversation: (conversationId: string): boolean => {
-      if (!/^[a-zA-Z0-9_-]{4,128}$/.test(conversationId)) return false;
+      if (!isNavigableConversationId(conversationId)) return false;
       let sent = false;
       for (const sess of sessions.values()) {
         try {

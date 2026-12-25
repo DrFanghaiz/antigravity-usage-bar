@@ -1219,3 +1219,61 @@ test('modelSlug fallback, thinkingTokens propagation, per-day models, and multi-
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('LocalUsageReader scans Remote Control (rc~...) DBs and resolves newly added 2.43 model enums', () => {
+  const root = mkdtempSync(join(tmpdir(), 'antibar-rc-enum-'));
+  try {
+    const appDir = join(root, 'antigravity');
+    const convDir = join(appDir, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+
+    const remoteCid = 'rc~devbox~sess2431';
+    const db = new DatabaseSync(join(convDir, `${remoteCid}.db`));
+    db.exec(`
+      CREATE TABLE trajectory_meta (key TEXT PRIMARY KEY, value BLOB);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+    `);
+    db.prepare('INSERT INTO trajectory_meta (key, value) VALUES (?, ?)').run(
+      'cascade_id',
+      Buffer.from(remoteCid),
+    );
+    const t0 = Date.UTC(2026, 11, 24, 10, 0, 0);
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(0, 14, buildStepMetadata(t0));
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(
+      1,
+      15,
+      buildStepMetadata(t0 + 10_000, { modelEnum: 1527, input: 100_000, output: 10_000, cache: 50_000, responseId: 'rc-resp-1' }),
+    );
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(
+      2,
+      15,
+      buildStepMetadata(t0 + 20_000, { modelEnum: 1531, input: 200_000, output: 20_000, cache: 0, responseId: 'rc-resp-2' }),
+    );
+    db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(
+      3,
+      15,
+      buildStepMetadata(t0 + 30_000, { modelEnum: 1667, input: 50_000, output: 5_000, cache: 0, responseId: 'rc-resp-3' }),
+    );
+    db.close();
+
+    const reader = new LocalUsageReader(appDir);
+    const bundle = reader.summarizeConversationBundle(remoteCid, [], FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h', 'both', 1, 1, true);
+    assert.equal(bundle.conversation.conversationId, remoteCid);
+    assert.equal(bundle.conversation.requestCount, 3);
+    const modelNames = bundle.conversation.models.map((m) => m.model).sort();
+    assert.deepEqual(modelNames, [
+      'Gemini 4 Hydrogen (Low)',
+      'Gemini 4 Hydrogen (XHigh)',
+      'Orchestrator (Carbon)',
+    ]);
+    assert.equal(bundle.conversation.apiEquivalentStatus, 'ok');
+    assert.equal(bundle.conversation.estimate5h.status, 'ok');
+
+    const range = reader.summarizeRange('custom', t0 - 60_000, t0 + 120_000, FALLBACK_MODELDIAL_ENTRIES, 'pro', '5h');
+    assert.equal(range.topConversations.length, 1);
+    assert.equal(range.topConversations[0].conversationId, remoteCid);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

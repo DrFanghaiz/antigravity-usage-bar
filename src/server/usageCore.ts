@@ -23,7 +23,7 @@ import { QuotaHistoryStore } from './quotaHistory.js';
 import { resolveRangeWindow } from './rangeUtils.js';
 import { UpdateManager } from './updater.js';
 
-export const PLUGIN_VERSION = '2.42.0';
+export const PLUGIN_VERSION = '2.43.1';
 const AUTO_MIN_FETCH_INTERVAL_MS = 5000;
 const DAY_MS = 86_400_000;
 

@@ -29,6 +29,10 @@ import {
   PRICING_VERIFIED_AT,
 } from './pricing.js';
 import {
+  isValidConversationId,
+  VALID_CONVERSATION_DB_FILE_RE,
+} from '../shared/conversationId.js';
+import {
   decodeProtoFields,
   protoFirstNumber,
   protoMilliseconds,
@@ -44,7 +48,7 @@ const KNOWN_MODEL_ENUMS = new Map<number, string>([
   [1071, 'Gemini 3.6 Flash (High)'],
   [1132, 'Gemini 3.5 Flash (High)'],
   [1298, 'Gemini 3.7 Flash'],
-  [1318, 'Gemini 3.8 Flash'],
+  [1318, 'Gemini 3.8 Flash (High)'],
   [1319, 'Gemini 3.8 Flash (Medium)'],
   [1320, 'Gemini 3.8 Flash'],
   [1401, 'Claude Opus 5.5 (Medium)'],
@@ -58,20 +62,22 @@ const KNOWN_MODEL_ENUMS = new Map<number, string>([
   [1438, 'Gemini 4 Carbon (Low)'],
   [1525, 'Gemini 4 Hydrogen (High)'],
   [1526, 'Gemini 4 Hydrogen (Medium)'],
+  [1527, 'Gemini 4 Hydrogen (Low)'],
   [1528, 'Gemini 4 Hydrogen (XHigh)'],
   [1530, 'Gemini 4 Hydrogen (High)'],
+  [1531, 'Gemini 4 Hydrogen (XHigh)'],
   [1532, 'Gemini 4 Neon (High)'],
   [1533, 'Gemini 4 Neon (Medium)'],
   [1534, 'Gemini 4 Neon (Low)'],
   [1535, 'Gemini 4 Neon (XHigh)'],
   [1537, 'Orchestrator (Neon)'],
   [1559, 'Gemini Helium (XHigh)'],
+  [1667, 'Orchestrator (Carbon)'],
   [1668, 'Orchestrator (Argon)'],
   [1669, 'Gemini 4 Hydrogen (Orchestrator)'],
 ]);
 
 export const LOCAL_USAGE_SOURCE = 'Antigravity 本机对话数值记录 (~/.gemini/antigravity/conversations/*.db)';
-const VALID_CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const USER_INPUT_STEP_TYPE = 14;
 const MAX_FILE_CACHE_ENTRIES = 600;
 
@@ -473,7 +479,7 @@ export class LocalUsageReader {
     const livePaths = new Set<string>();
     let unreadableFiles = 0;
     for (const name of names) {
-      if (!/^[\w-]+\.db$/.test(name)) continue;
+      if (!VALID_CONVERSATION_DB_FILE_RE.test(name)) continue;
       const path = join(this.conversationsDir, name);
       livePaths.add(path);
       try {
@@ -766,7 +772,7 @@ export class LocalUsageReader {
     DatabaseSync: DatabaseSyncConstructor,
     conversationId: string,
   ): ConversationFiles {
-    if (!VALID_CONV_ID_RE.test(conversationId) || !existsSync(this.conversationsDir)) {
+    if (!isValidConversationId(conversationId) || !existsSync(this.conversationsDir)) {
       return { primary: null, children: [] };
     }
     let files: DbFile[];
@@ -1196,7 +1202,7 @@ export class LocalUsageReader {
     modelCalibration?: ModelCalibration,
   ): { conversation: ConversationUsageSummary; turns: TurnUsageSummary[] } {
     const DatabaseSync = getDatabaseSync();
-    const files = DatabaseSync && VALID_CONV_ID_RE.test(conversationId)
+    const files = DatabaseSync && isValidConversationId(conversationId)
       ? this.collectAllFilesForConversation(DatabaseSync, conversationId)
       : null;
     const effectiveStarts =
@@ -1340,7 +1346,7 @@ export class LocalUsageReader {
     modelCalibration?: ModelCalibration,
   ): TurnUsageSummary[] {
     const DatabaseSync = getDatabaseSync();
-    const files = DatabaseSync && VALID_CONV_ID_RE.test(conversationId)
+    const files = DatabaseSync && isValidConversationId(conversationId)
       ? this.collectAllFilesForConversation(DatabaseSync, conversationId)
       : null;
     return this.buildTurnSummaries(

@@ -216,9 +216,6 @@ export async function startServer(): Promise<void> {
       },
       _meta: {
         ui: { resourceUri: APP_URI },
-        'com.google.antigravity/ui': {
-          entrypoints: [{ type: 'aux_pane', title: 'Usage Bar' }],
-        },
       },
     },
     async (args) => {

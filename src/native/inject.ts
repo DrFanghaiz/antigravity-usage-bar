@@ -6,6 +6,11 @@ import type {
   TurnUsageSummary,
 } from '../shared/types.js';
 import { resolveLocale, t, type ResolvedLocale } from '../shared/i18n.js';
+import {
+  extractConversationIdFromLocation,
+  isNavigableConversationId,
+  isRunningStatusHeading,
+} from '../shared/conversationId.js';
 
 declare global {
   interface Window {
@@ -28,7 +33,9 @@ const PAGE_HOST_ID = 'antibar-page-host';
 const TURN_CLASS = 'ab-turn-est';
 const TURN_FOOTER_CLASS = 'ab-turn-est-footer';
 const RESPONSE_SELECTOR = '[data-testid="agent-response"]';
-const HOST_SELECTOR = `${RESPONSE_SELECTOR},[data-testid="user-message"],[data-testid="cascade-system-message-toolbar"],[data-testid="conversation-header"],nav[aria-label="Breadcrumb"],nav[aria-label*="breadcrumb" i],[class*="bg-sidebar"]`;
+const USER_MSG_SELECTOR = '[data-testid="user-input-step"],[data-testid="user-message"]';
+const SIDE_CONV_TAB_SELECTOR = '[data-testid="subagent-tab-conversation"],[data-testid="side-question-tab-conversation"]';
+const HOST_SELECTOR = `${RESPONSE_SELECTOR},${USER_MSG_SELECTOR},[data-testid="cascade-system-message-toolbar"],[data-testid="conversation-header"],[data-testid="sidebar-navigation-items"],[data-testid="titlebar-more-actions"],[data-testid="toggle-overview-panel"],[data-testid="toggle-aux-sidebar"],nav[aria-label="Breadcrumb"],nav[aria-label*="breadcrumb" i],[class*="bg-sidebar"]`;
 const INJECTED_SELECTOR = '[data-antibar-root]';
 const STREAM_REFRESH_MS = 3500;
 
@@ -127,23 +134,7 @@ function formatInlineEstimate(
 }
 
 function activeConversationId(): string {
-  const pathPatterns = [
-    /(?:^|\/)c\/([a-zA-Z0-9_-]{4,128})(?:\/|$)/,
-    /(?:^|\/)conversations\/([a-zA-Z0-9_-]{4,128})(?:\/|$)/,
-    /(?:^|\/)swarm\/([a-zA-Z0-9_-]{4,128})(?:\/|$)/,
-  ];
-  for (const re of pathPatterns) {
-    const m = location.pathname.match(re) || location.hash.match(re);
-    if (m) return m[1];
-  }
-  try {
-    const sp = new URLSearchParams(location.search);
-    const q = sp.get('conversationId') || sp.get('cid') || '';
-    if (/^[a-zA-Z0-9_-]{4,128}$/.test(q)) return q;
-  } catch {
-    // Ignore malformed search string
-  }
-  return '';
+  return extractConversationIdFromLocation(location.pathname, location.hash, location.search);
 }
 
 function findHeaderHost(): HTMLElement | null {
@@ -153,6 +144,32 @@ function findHeaderHost(): HTMLElement | null {
   if (breadcrumb?.parentElement) return breadcrumb.parentElement;
   const convHeader = document.querySelector<HTMLElement>('[data-testid="conversation-header"]');
   if (convHeader) return convHeader;
+  const titlebarAnchor =
+    document.querySelector<HTMLElement>('[data-testid="titlebar-more-actions"]') ??
+    document.querySelector<HTMLElement>('[data-testid="toggle-overview-panel"]') ??
+    document.querySelector<HTMLElement>('[data-testid="toggle-aux-sidebar"]');
+  if (titlebarAnchor) {
+    let headerBar: HTMLElement | null = titlebarAnchor.closest<HTMLElement>('header');
+    if (!headerBar) {
+      for (let p = titlebarAnchor.parentElement; p && p !== document.body; p = p.parentElement) {
+        const r = p.getBoundingClientRect();
+        if (r.width > 200 && r.height > 20 && r.height <= 88) {
+          headerBar = p;
+          if (p.children.length >= 2) break;
+        }
+      }
+    }
+    if (headerBar) {
+      const leftGroup = [...headerBar.children].find(
+        (el): el is HTMLElement =>
+          el instanceof HTMLElement &&
+          !el.contains(titlebarAnchor) &&
+          !el.matches(INJECTED_SELECTOR) &&
+          Boolean(el.querySelector('nav') || (el.textContent?.trim().length ?? 0) > 0),
+      );
+      if (leftGroup) return leftGroup;
+    }
+  }
   const mainHeader = document.querySelector<HTMLElement>('main header');
   if (mainHeader) {
     const r = mainHeader.getBoundingClientRect();
@@ -583,6 +600,8 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       }
       return { anchor, container: anchor.parentElement };
     }
+    const navItems = document.querySelector<HTMLElement>('[data-testid="sidebar-navigation-items"]');
+    if (navItems) return { anchor: null, container: navItems };
     const sidebar = document.querySelector<HTMLElement>('[class*="bg-sidebar"]');
     const col = sidebar?.querySelector<HTMLElement>('.flex.flex-col.gap-1, .flex.flex-col.gap-1\\.5') ?? null;
     if (col) return { anchor: null, container: col };
@@ -729,6 +748,12 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     document.body.append(turnPopEl);
   }
 
+  function queryMainElements(selector: string): HTMLElement[] {
+    return [...document.querySelectorAll<HTMLElement>(selector)].filter(
+      (el) => !el.closest(SIDE_CONV_TAB_SELECTOR) && !el.closest(INJECTED_SELECTOR),
+    );
+  }
+
   function resolveTurnFromStepIndex(stepIndex: number, starts?: number[]): number {
     if (!starts || starts.length === 0 || !Number.isInteger(stepIndex) || stepIndex < 0) return -1;
     for (let i = starts.length - 1; i >= 0; i--) {
@@ -743,12 +768,18 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       const n = Number(stepEls[i].getAttribute('data-step-index'));
       if (Number.isInteger(n) && n >= 0) return n;
     }
-    const own = Number(resp.getAttribute('data-step-index'));
-    if (Number.isInteger(own) && own >= 0) return own;
+    const ownAttr = resp.getAttribute('data-step-index') ?? resp.closest<HTMLElement>('[data-step-index]')?.getAttribute('data-step-index');
+    if (ownAttr !== null && ownAttr !== undefined) {
+      const own = Number(ownAttr);
+      if (Number.isInteger(own) && own >= 0) return own;
+    }
     const prevUser = resp.previousElementSibling;
-    if (prevUser?.matches('[data-testid="user-message"][data-step-index]')) {
-      const u = Number(prevUser.getAttribute('data-step-index'));
-      if (Number.isInteger(u) && u >= 0) return u;
+    if (prevUser instanceof HTMLElement && prevUser.matches(USER_MSG_SELECTOR)) {
+      const uAttr = prevUser.getAttribute('data-step-index') ?? prevUser.querySelector<HTMLElement>('[data-step-index]')?.getAttribute('data-step-index');
+      if (uAttr !== null && uAttr !== undefined) {
+        const u = Number(uAttr);
+        if (Number.isInteger(u) && u >= 0) return u;
+      }
     }
     return null;
   }
@@ -757,8 +788,8 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
     totalTurns?: number,
     turnStartStepIndices?: number[],
   ): Array<{ resp: HTMLElement; turnIndex: number }> {
-    const userMsgs = [...document.querySelectorAll<HTMLElement>('[data-testid="user-message"]')];
-    const responses = [...document.querySelectorAll<HTMLElement>(RESPONSE_SELECTOR)];
+    const userMsgs = queryMainElements(USER_MSG_SELECTOR);
+    const responses = queryMainElements(RESPONSE_SELECTOR);
     const starts = turnStartStepIndices && turnStartStepIndices.length > 0 ? turnStartStepIndices : undefined;
 
     const findUiMatch = (resp: HTMLElement): number => {
@@ -812,14 +843,53 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
   }
 
   function isTurnRunning(resp: HTMLElement): boolean {
-    const h6Text = resp.querySelector('h6')?.textContent?.trim() ?? '';
-    return /正在执行|Working|Generating|Thinking/i.test(h6Text);
+    for (const h6 of resp.querySelectorAll<HTMLElement>('h6')) {
+      if (h6.closest('[data-markdown-root],[data-testid="planner-response-text"]')) continue;
+      if (isRunningStatusHeading(h6.textContent ?? '')) return true;
+    }
+    return false;
   }
 
   function findResponseToolbarRow(resp: HTMLElement): HTMLElement | null {
-    const scope = resp.parentElement;
-    if (!scope) return null;
-    const toolbar = scope.querySelector<HTMLElement>('[data-testid="cascade-system-message-toolbar"]');
+    let toolbar: HTMLElement | null = null;
+    let scope: HTMLElement | null = resp.closest<HTMLElement>('[data-turn-content]');
+    if (scope && scope.closest(SIDE_CONV_TAB_SELECTOR)) scope = null;
+    if (!scope || !scope.querySelector('[data-testid="cascade-system-message-toolbar"]')) {
+      scope = null;
+      for (
+        let parent = resp.parentElement, depth = 0;
+        parent && depth < 6 && parent !== document.body && !parent.closest(SIDE_CONV_TAB_SELECTOR);
+        parent = parent.parentElement, depth++
+      ) {
+        if (parent.querySelectorAll(RESPONSE_SELECTOR).length !== 1) break;
+        if (parent.querySelector('[data-testid="cascade-system-message-toolbar"]')) {
+          scope = parent;
+          break;
+        }
+      }
+    }
+    if (scope) {
+      const toolbars = [...scope.querySelectorAll<HTMLElement>('[data-testid="cascade-system-message-toolbar"]')].filter(
+        (tb) => !tb.closest(SIDE_CONV_TAB_SELECTOR) && !tb.closest(USER_MSG_SELECTOR),
+      );
+      toolbar = toolbars[toolbars.length - 1] ?? null;
+    } else {
+      toolbar = resp.querySelector<HTMLElement>('[data-testid="cascade-system-message-toolbar"]');
+      if (!toolbar) {
+        for (let sib = resp.nextElementSibling; sib instanceof HTMLElement; sib = sib.nextElementSibling) {
+          if (sib.matches(USER_MSG_SELECTOR) || sib.matches(RESPONSE_SELECTOR)) break;
+          if (sib.matches('[data-testid="cascade-system-message-toolbar"]')) {
+            toolbar = sib;
+            break;
+          }
+          const nested = sib.querySelector<HTMLElement>('[data-testid="cascade-system-message-toolbar"]');
+          if (nested) {
+            toolbar = nested;
+            break;
+          }
+        }
+      }
+    }
     if (!toolbar) return null;
     const row =
       [...toolbar.children].find(
@@ -878,7 +948,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
       return;
     }
 
-    const nextRunning = new Set([...document.querySelectorAll<HTMLElement>(RESPONSE_SELECTOR)].filter(isTurnRunning));
+    const nextRunning = new Set(queryMainElements(RESPONSE_SELECTOR).filter(isTurnRunning));
     force ||= [...runningResponses].some((resp) => !nextRunning.has(resp));
     runningResponses = nextRunning;
 
@@ -1488,7 +1558,7 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
         scheduleScan();
         break;
       }
-      if (r.target.closest(INJECTED_SELECTOR)) continue;
+      if (r.target.closest(INJECTED_SELECTOR) || r.target.closest(SIDE_CONV_TAB_SELECTOR)) continue;
       const host = r.target.closest(HOST_SELECTOR);
       const response = r.target.closest<HTMLElement>(RESPONSE_SELECTOR);
       const changedRunning = response && runningResponses.has(response) !== isTurnRunning(response);
@@ -1553,16 +1623,26 @@ export function bootInjectedUi(bundleVersion: string, bundleHash: string): void 
 
   window.__antibarNavigate = (conversationId: string) => {
     const cid = String(conversationId ?? '').trim();
-    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cid)) return;
+    if (!isNavigableConversationId(cid)) return;
     state.convOpen = false;
     state.turnPopIdx = null;
     renderConvBadge();
     renderTurnPopover();
     void toggleUsagePage(false);
+    const encodedCid = encodeURIComponent(cid);
     const links = [...document.querySelectorAll<HTMLAnchorElement>('aside a[href], nav a[href], [class*="bg-sidebar"] a[href]')];
     const match = links.find((a) => {
       const href = a.getAttribute('href') ?? '';
-      return href === `/c/${cid}` || href.startsWith(`/c/${cid}?`) || href.startsWith(`/c/${cid}/`);
+      return (
+        href === `/c/${cid}` ||
+        href.startsWith(`/c/${cid}?`) ||
+        href.startsWith(`/c/${cid}/`) ||
+        href.startsWith(`/c/${cid}+`) ||
+        href === `/c/${encodedCid}` ||
+        href.startsWith(`/c/${encodedCid}?`) ||
+        href.startsWith(`/c/${encodedCid}/`) ||
+        href.startsWith(`/c/${encodedCid}+`)
+      );
     });
     if (match) {
       match.click();

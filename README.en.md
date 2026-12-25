@@ -4,12 +4,12 @@
 
 # Antigravity Usage Bar
 
-**Native Quota Tracking, Usage Analytics & Local Estimator for Google Antigravity (2.0+ / 2.42.0) on Windows**
+**Native Quota Tracking, Usage Analytics & Local Estimator for Google Antigravity (2.0+ / 2.43.1) on Windows**
 
 <p align="center">
   <a href="https://github.com/DrFanghaiz/antigravity-usage-bar/releases"><img height="20" src="https://img.shields.io/github/v/release/DrFanghaiz/antigravity-usage-bar?style=flat-square&color=2f75c3&label=Release" alt="Release" /></a>&nbsp;
   <a href="https://github.com/DrFanghaiz/antigravity-usage-bar/releases"><img height="20" src="https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square" alt="Platform Windows" /></a>&nbsp;
-  <a href="https://github.com/DrFanghaiz/antigravity-usage-bar"><img height="20" src="https://img.shields.io/badge/Antigravity-2.42.0-181a1f?style=flat-square" alt="Antigravity 2.42.0" /></a>&nbsp;
+  <a href="https://github.com/DrFanghaiz/antigravity-usage-bar"><img height="20" src="https://img.shields.io/badge/Antigravity-2.43.1-181a1f?style=flat-square" alt="Antigravity 2.43.1" /></a>&nbsp;
   <a href="https://nodejs.org/"><img height="20" src="https://img.shields.io/badge/Node-%3E%3D22.13-339933?style=flat-square" alt="Node >= 22.13" /></a>&nbsp;
   <a href="package.json"><img height="20" src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=flat-square" alt="TypeScript Strict" /></a>&nbsp;
   <a href="#privacy--security"><img height="20" src="https://img.shields.io/badge/Privacy-Local%20Read--Only-16a34a?style=flat-square" alt="Local Read-Only" /></a>
@@ -53,7 +53,7 @@
 
 ## Dashboard Previews
 
-> Every screenshot automatically adapts to your GitHub light or dark theme preference, captured from `v2.42.0`:
+> Every screenshot automatically adapts to your GitHub light or dark theme preference, captured from `v2.43.1`:
 
 <p align="center">
   <strong>Overview Dashboard (Dual 5h / Weekly Quota · Thinking Tokens · 7d WoW · 32-Week Heatmap)</strong>
@@ -102,7 +102,7 @@ Please install Antigravity Usage Bar from https://github.com/DrFanghaiz/antigrav
 <details>
 <summary><strong>Option B: Manual Offline ZIP Install (No Build Tools Required)</strong></summary>
 
-1. Download **`antigravity-usage-bar-v2.42.0.zip`** from the [latest GitHub Release](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) (optionally verify its SHA-256 against the attached `checksums.txt`).
+1. Download **`antigravity-usage-bar-v2.43.1.zip`** from the [latest GitHub Release](https://github.com/DrFanghaiz/antigravity-usage-bar/releases/latest) (optionally verify its SHA-256 against the attached `checksums.txt`).
 2. Extract the archive contents directly into:
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-usage-bar\

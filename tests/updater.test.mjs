@@ -16,7 +16,13 @@ import {
 } from '../.test-dist/server/updater.js';
 import { PLUGIN_VERSION, UsageCore } from '../.test-dist/server/usageCore.js';
 import { UsageBarService } from '../.test-dist/server/index.js';
-import { isHubPage } from '../.test-dist/sidecar/cdpHost.js';
+import { isHubPage, readDevToolsPortFile, resolveDevToolsPortFileCandidates } from '../.test-dist/sidecar/cdpHost.js';
+import {
+  extractConversationIdFromLocation,
+  isNavigableConversationId,
+  isRunningStatusHeading,
+  isValidConversationId,
+} from '../.test-dist/shared/conversationId.js';
 
 test('normalizeVersion strips leading v and whitespace', () => {
   assert.equal(normalizeVersion('v2.1.0'), '2.1.0');
@@ -416,6 +422,138 @@ test('UpdateManager.applyUpdate fails closed when checksums.txt cannot be fetche
     assert.equal(htmlSnap.latestVersion, '2.42.0.1');
     assert.equal(htmlSnap.hasUpdate, true);
     assert.equal(htmlSnap.assetName, 'antigravity-usage-bar-v2.42.0.1.zip');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('conversationId helpers handle Remote Control (~), composite /c/<id1>+<id2>, and reject unsafe paths', () => {
+  assert.equal(isValidConversationId('b34436f8-5c09-4cf3-9bf7-b1146601d1ea'), true);
+  assert.equal(isValidConversationId('rc~devbox~session_1'), true);
+  assert.equal(isValidConversationId('..'), false);
+  assert.equal(isValidConversationId('a/b'), false);
+  assert.equal(isNavigableConversationId('new'), false);
+  assert.equal(isNavigableConversationId('rc~a'), true);
+
+  assert.equal(
+    extractConversationIdFromLocation('/c/b34436f8-5c09-4cf3-9bf7-b1146601d1ea'),
+    'b34436f8-5c09-4cf3-9bf7-b1146601d1ea',
+  );
+  assert.equal(extractConversationIdFromLocation('/c/rc~devbox~sess01'), 'rc~devbox~sess01');
+  assert.equal(extractConversationIdFromLocation('/c/rc%7Edevbox%7Esess02'), 'rc~devbox~sess02');
+  assert.equal(
+    extractConversationIdFromLocation('/c/b34436f8-5c09-4cf3-9bf7-b1146601d1ea+rc~devbox~sess01'),
+    'b34436f8-5c09-4cf3-9bf7-b1146601d1ea',
+  );
+  assert.equal(extractConversationIdFromLocation('/c/b34436f8-5c09-4cf3-9bf7-b1146601d1ea+'), '');
+  assert.equal(extractConversationIdFromLocation('/c/new'), '');
+  assert.equal(extractConversationIdFromLocation('/c/..%2Fsecret'), '');
+  assert.equal(extractConversationIdFromLocation('/', '#/swarm/swarm-9876'), 'swarm-9876');
+  assert.equal(extractConversationIdFromLocation('/', '', '?cid=rc~host~4321'), 'rc~host~4321');
+});
+
+test('isRunningStatusHeading distinguishes active English/Chinese headings from completed states', () => {
+  for (const active of [
+    'Working',
+    'Agent working',
+    'Generating...',
+    'Thinking...',
+    'Analyzing',
+    'Exploring',
+    'Reading page',
+    'Editing files',
+    'Running command',
+    'Compacting',
+    '正在执行',
+    '正在思考…',
+    '正在分析',
+    '正在探索',
+    '正在读取',
+    '正在编辑文件',
+    '正在运行命令',
+    '正在压缩上下文',
+    '执行中',
+    '等待中',
+  ]) {
+    assert.equal(isRunningStatusHeading(active), true, `expected active heading: ${active}`);
+  }
+  for (const idle of [
+    '',
+    'Worked for 12s',
+    'Completed',
+    'Explored',
+    'Read',
+    'Edited',
+    '用时 12秒',
+    '已完成',
+    '已编辑',
+    'Working on a very long normal markdown heading that exceeds eighty characters in total length and should never match',
+  ]) {
+    assert.equal(isRunningStatusHeading(idle), false, `expected non-running heading: ${idle}`);
+  }
+});
+
+test('readDevToolsPortFile prioritizes AGY_BROWSER_ACTIVE_PORT_FILE and falls back across platform paths', () => {
+  const winCandidates = resolveDevToolsPortFileCandidates({
+    platform: 'win32',
+    home: 'C:\\Users\\Alice',
+    env: {
+      ANTIGRAVITY_CDP_PORT_FILE: 'D:\\custom\\port.txt',
+      AGY_BROWSER_ACTIVE_PORT_FILE: 'C:\\Users\\Alice\\AppData\\Roaming\\Antigravity\\DevToolsActivePort',
+      ANTIGRAVITY_USER_DATA_DIR: 'D:\\agy-data',
+      APPDATA: 'C:\\Users\\Alice\\AppData\\Roaming',
+    },
+  });
+  assert.deepEqual(winCandidates, [
+    'D:\\custom\\port.txt',
+    'C:\\Users\\Alice\\AppData\\Roaming\\Antigravity\\DevToolsActivePort',
+    'D:\\agy-data\\DevToolsActivePort',
+  ]);
+
+  const macCandidates = resolveDevToolsPortFileCandidates({
+    platform: 'darwin',
+    home: '/Users/alice',
+    env: {},
+  });
+  assert.deepEqual(macCandidates, ['/Users/alice/Library/Application Support/Antigravity/DevToolsActivePort']);
+
+  const linuxCandidates = resolveDevToolsPortFileCandidates({
+    platform: 'linux',
+    home: '/home/alice',
+    env: { XDG_CONFIG_HOME: '/home/alice/.xdg' },
+  });
+  assert.deepEqual(linuxCandidates, ['/home/alice/.xdg/Antigravity/DevToolsActivePort']);
+
+  const dir = mkdtempSync(join(tmpdir(), 'antibar-cdp-port-'));
+  try {
+    const activePortFile = join(dir, 'active-port');
+    const fallbackDataDir = join(dir, 'user-data');
+    mkdirSync(fallbackDataDir, { recursive: true });
+    writeFileSync(activePortFile, '61234\n/devtools/browser/abc\n', 'utf8');
+    writeFileSync(join(fallbackDataDir, 'DevToolsActivePort'), '62222\n/devtools/browser/def\n', 'utf8');
+
+    assert.equal(
+      readDevToolsPortFile({
+        platform: process.platform,
+        env: {
+          AGY_BROWSER_ACTIVE_PORT_FILE: activePortFile,
+          ANTIGRAVITY_USER_DATA_DIR: fallbackDataDir,
+        },
+      }),
+      61234,
+    );
+
+    // Falls back to ANTIGRAVITY_USER_DATA_DIR when explicit env file does not exist
+    assert.equal(
+      readDevToolsPortFile({
+        platform: process.platform,
+        env: {
+          AGY_BROWSER_ACTIVE_PORT_FILE: join(dir, 'missing-port'),
+          ANTIGRAVITY_USER_DATA_DIR: fallbackDataDir,
+        },
+      }),
+      62222,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
